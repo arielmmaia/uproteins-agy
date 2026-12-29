@@ -136,9 +136,10 @@ def run_workflow(
         )
 
     elif mode == "ms":
+        decoy_mode = getattr(args, "decoy_mode", "reverse")
         genome = ps.PeptideSearch("Genome", args.mass_spec, "genome_database.fasta", args)
         genome.peptide_identification()
-        genome_decoy = Decoy(db="genome_database.fasta", db_type="Genome")
+        genome_decoy = Decoy(db="genome_database.fasta", db_type="Genome", decoy_mode=decoy_mode)
         genome_decoy.reverse_sequences().to_fasta()
         genome_decoy_search = ps.PeptideSearch("Genome", args.mass_spec, "Genome/Percolator/Genome_decoy.fasta", args, decoy=True)
         genome_decoy_search.peptide_identification()
@@ -146,7 +147,7 @@ def run_workflow(
         if args.transcriptome:
             transcriptome = ps.PeptideSearch("Transcriptome", args.mass_spec, "transcriptome_database.fasta", args)
             transcriptome.peptide_identification()
-            transcriptome_decoy = Decoy(db="transcriptome_database.fasta", db_type="Transcriptome")
+            transcriptome_decoy = Decoy(db="transcriptome_database.fasta", db_type="Transcriptome", decoy_mode=decoy_mode)
             transcriptome_decoy.reverse_sequences().to_fasta()
             transcriptome_decoy_search = ps.PeptideSearch("Transcriptome", args.mass_spec, "Transcriptome/Percolator/Transcriptome_decoy.fasta", args, decoy=True)
             transcriptome_decoy_search.peptide_identification()
@@ -154,6 +155,11 @@ def run_workflow(
         manifest.record_stage(
             mode="ms",
             cli_args=vars(args),
+            active_policies={
+                "decoy_mode": decoy_mode,
+                "java_mem": getattr(args, "java_mem", "48G"),
+                "ms_enzyme": getattr(args, "e", None),
+            },
             db_counts=decoy_counts,
         )
 

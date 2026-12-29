@@ -17,93 +17,122 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+from __future__ import annotations
+
 import os
-import sys
+import pathlib
+import shutil
+import subprocess
+
+_MSGF_ALLOWED_ARGS: tuple[str, ...] = (
+    "t",
+    "ti",
+    "thread",
+    "tasks",
+    "m",
+    "inst",
+    "e",
+    "protocol",
+    "ntt",
+    "mod",
+    "minLength",
+    "maxLength",
+    "minCharge",
+    "maxCharge",
+    "n",
+    "ccm",
+    "maxMissedCleavages",
+    "numMods",
+)
 
 
-class PeptideSearch(object):
-    def __init__(self, database_type, ms_files_folder, orf_file, args, decoy=False):
-        self.database_type = database_type
-        self.ms_files_folder = ms_files_folder
-        self.orf_file = orf_file
+def resolve_msgf_jar(args=None, repo_root: pathlib.Path | None = None) -> pathlib.Path:
+    """Resolve MSGFPlus.jar from CLI arg, MSGFPLUS_JAR env var, or repo dependencies/ (CLN-03B)."""
+    explicit = getattr(args, "msgf_jar", None) if args is not None else None
+    if explicit:
+        return pathlib.Path(explicit)
+    env_jar = os.environ.get("MSGFPLUS_JAR")
+    if env_jar:
+        return pathlib.Path(env_jar)
+    root = repo_root if repo_root is not None else pathlib.Path(__file__).resolve().parents[1]
+    return root / "dependencies" / "MSGF" / "MSGFPlus.jar"
+
+
+class PeptideSearch:
+    """Isolated, shell-safe MS-GF+ search runner (BUG-19C1, BUG-19C2b, BUG-19C3, CLN-03B)."""
+
+    def __init__(self, database_type: str, ms_files_folder: str | pathlib.Path, orf_file: str | pathlib.Path, args, decoy: bool = False):
+        self.database_type = str(database_type)
+        self.ms_files_folder = pathlib.Path(ms_files_folder)
+        self.orf_file = pathlib.Path(orf_file)
         self.args = args
-        self.path = sys.path[0]
-        self.decoy = decoy
+        self.path = pathlib.Path(__file__).resolve().parents[1]
+        self.decoy = bool(decoy)
+
+    def _discover_mzml_files(self) -> list[pathlib.Path]:
+        """Discover .mzML files case-insensitively in deterministic sorted order (BUG-19C2b)."""
+        folder = self.ms_files_folder.resolve()
+        return sorted(
+            p for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() == ".mzml"
+        )
 
     def peptide_identification(self):
-        print("\nPerforming peptide search using %s database\n" % self.database_type)
-        cmd_dir_ms = 'mkdir %s' % self.database_type
-        os.system(cmd_dir_ms)
-        cmd_copy_orf = 'cp %s %s/' % (self.orf_file, self.database_type)
-        os.system(cmd_copy_orf)
-        cmd_copy_db = f'cp {self.orf_file} {os.path.abspath(self.ms_files_folder)}/.'
-        os.system(cmd_copy_db)
+        """Stage database inside outdir/<database_type> (never mutating --Mass_spec) and run MS-GF+."""
+        print(f"\nPerforming peptide search using {self.database_type} database\n")
+        work_dir = pathlib.Path(self.database_type)
+        work_dir.mkdir(parents=True, exist_ok=True)
 
-        # list of arguments passed by argparser
-        # arg_list = []
-        # for item in vars(self.args).items():
-        #     item_list = [None, "Mass_spec", "outdir", "Transcriptome", "mode"]
-        #     if item[0] not in item_list:
-        #         arg_list.append("--%s %s" % (item[0], item[1]))
-        # arg_string = ""
-        # for i in range(len(arg_list)):
-        #     arg_string += "%s " % arg_list[i]
+        staged_db = work_dir / self.orf_file.name
+        if self.orf_file.is_file() and self.orf_file.resolve() != staged_db.resolve():
+            shutil.copy2(self.orf_file, staged_db)
 
-        # cmd_pep_search = 'Rscript %s/mzid_workflow.R %s--database %s --folder %s'\
-        #                  % (sys.path[0], arg_string, os.path.abspath(self.orf_file), self.ms_files_folder)
-        # os.system(cmd_pep_search)
         self.loop_search()
-        cmd_move = 'mv %s/*.mzid %s/' % (self.ms_files_folder, self.database_type)
-        os.system(cmd_move)
+        return self
 
     def loop_search(self):
-        files = [i for i in os.listdir(os.path.abspath(self.ms_files_folder)) if i.endswith('mzML')]
-        for file in files:
-            self.run_msgf(file)
+        for mzml_path in self._discover_mzml_files():
+            self.run_msgf(mzml_path)
         return self
 
-    def run_msgf(self, file):
-        self._check_folder()
-        output = ""
-        if self.decoy:
-            output = f" -o {self.args.mass_spec}/{file}_decoy.mzid"
-        ms_args = ""
-        item_list = [None, "mass_spec", "outdir", "transcriptome", "mode", 'skip_assembly', 'skip_db', 'skip_ms',
-                     'skip_postms', 'skip_validation', 'gtf', 'single', 'reads1', 'reads2', 'strandness', 'gffcompare_path',
-                     'gffread_path', 'genome', 'proteome', 'minsize', 'maxsize', 'starts', 'stops', 'threads']
-        for arg in vars(self.args).items():
-            if arg[0] not in item_list and arg[1] is not None:
-                ms_args += f" -{arg[0]} {arg[1]}"
-        db = os.path.abspath(self.orf_file)
-        cmd = f'java -Xmx48G -jar {self.path}/dependencies/MSGF/MSGFPlus.jar -d {db}{output} -tda 0 -s {self.args.mass_spec}/{file} -addFeatures 1{ms_args}'
-        os.system(cmd)
+    def _java_memory(self) -> str:
+        val = getattr(self.args, "java_mem", None)
+        if val:
+            return str(val).strip()
+        return os.environ.get("UPROTEINS_JAVA_MEM", "48G")
+
+    def build_msgf_command(self, mzml_file: str | pathlib.Path) -> list[str]:
+        """Construct a properly quoted argv list for MS-GF+ writing directly into outdir."""
+        mzml_path = pathlib.Path(mzml_file)
+        if not mzml_path.is_absolute():
+            mzml_path = (self.ms_files_folder / mzml_path).resolve()
+
+        work_dir = pathlib.Path(self.database_type)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        out_name = f"decoy_{mzml_path.stem}.mzid" if self.decoy else f"{mzml_path.stem}.mzid"
+        out_mzid = work_dir / out_name
+
+        jar_path = resolve_msgf_jar(self.args, repo_root=self.path)
+        db_path = self.orf_file.resolve()
+
+        cmd: list[str] = [
+            "java",
+            f"-Xmx{self._java_memory()}",
+            "-jar", str(jar_path),
+            "-d", str(db_path),
+            "-o", str(out_mzid),
+            "-tda", "0",
+            "-s", str(mzml_path),
+            "-addFeatures", "1",
+        ]
+        arg_dict = vars(self.args) if self.args is not None else {}
+        for key in _MSGF_ALLOWED_ARGS:
+            val = arg_dict.get(key)
+            if val is not None:
+                cmd.extend([f"-{key}", str(val)])
+        return cmd
+
+    def run_msgf(self, file: str | pathlib.Path):
+        cmd = self.build_msgf_command(file)
+        subprocess.run(cmd, check=True)
         return self
-
-    def _check_folder(self):
-        if not os.path.exists('mzid'):
-            os.system('mkdir mzid')
-        if self.args.transcriptome and not os.path.exists('mzid/Transcriptome'):
-            os.system('mkdir mzid/Transcriptome')
-        if not os.path.exists('mzid/Genome'):
-            os.system('mkdir mzid/Genome')
-
-
-    def peptide_filtering(self):
-        """ DEPRECATED FOR NOW """
-        print("Filtering peptide identification")
-
-        # list of arguments passed by argparser
-        arg_list = []
-        for item in vars(self.args).items():
-            item_list = [None, "Mass_spec", "outdir", "Transcriptome", "mode"]
-            if item[0] not in item_list:
-                arg_list.append("--%s %s" % (item[0], item[1]))
-        arg_string = ""
-        for i in range(len(arg_list)):
-            arg_string += "%s " % arg_list[i]
-
-        cmd_ms_filter = 'Rscript %s/workflow_filter.R %s--folder %s/' % (sys.path[0], arg_string, self.database_type)
-        os.system(cmd_ms_filter)
-        cmd_cat = 'cat %s/*pepseq.txt > %s/clustered_peptides.txt' % (self.database_type, self.database_type)
-        os.system(cmd_cat)
-

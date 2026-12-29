@@ -51,7 +51,7 @@ class PostMSPipeline(object):
         self._reformat_results()
 
     def _run_percolator(self):
-        perc = PercolatorProcessing(folder=self.folder, filetype=self.filetype)
+        perc = PercolatorProcessing(folder=self.folder, filetype=self.filetype, args=self.args)
         perc.create_metafiles().convert_to_pin()
         perc.percolate()
 

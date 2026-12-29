@@ -18,53 +18,92 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+from __future__ import annotations
+
 import logging
-import os
 import pathlib
-import sys
+
 from Bio import SeqIO
 
+from .postprocess.percolator import PercolatorProcessing
 
 logger = logging.getLogger(__name__)
+
+VALID_DECOY_MODES: tuple[str, ...] = ("reverse", "tryptic-pseudo-reverse")
 
 
 def classify_fasta_header(header: str) -> str:
     """Classify a FASTA header token into 'anno', 'contam', or 'novel'."""
-    token = header.split()[0]
-    if token.startswith("decoy_"):
-        token = token[6:]
-    if "_CONTAM" in token or token.startswith("contaminant_") or token.startswith("Reverse_contaminant_"):
+    token = header.split()[0].removeprefix("decoy_")
+    if "_CONTAM" in token or token.startswith(("contaminant_", "Reverse_contaminant_")):
         return "contam"
     if "_ANNO" in token:
         return "anno"
     return "novel"
 
 
-class Decoy(object):
-    """Authoritative Contract 2 decoy FASTA generator (BUG-01, BUG-02).
+def tryptic_pseudo_reverse(seq: str) -> str:
+    """Reverse tryptic peptide segments while keeping K/R cleavage sites in place (METH-06).
+
+    Preserves the N-terminal initiator M (when present) and every K/R residue position
+    so decoy tryptic peptide length and mass distributions match the target proteome.
+    """
+    if len(seq) <= 2:
+        return seq
+    out: list[str] = []
+    start = 0
+    if seq[0] == "M":
+        out.append("M")
+        start = 1
+    seg: list[str] = []
+    for ch in seq[start:]:
+        if ch in ("K", "R"):
+            if seg:
+                out.append("".join(reversed(seg)))
+                seg = []
+            out.append(ch)
+        else:
+            seg.append(ch)
+    if seg:
+        if len(seg) > 1:
+            out.append("".join(reversed(seg[:-1])) + seg[-1])
+        else:
+            out.append(seg[0])
+    return "".join(out)
+
+
+class Decoy:
+    """Authoritative Contract 2 decoy FASTA generator (BUG-01, BUG-02, METH-06).
 
     Generates strictly 1:1 ``decoy_``-prefixed sequences from every non-empty record in
-    the target FASTA (``novel + _ANNO + _CONTAM``), preserving the C-terminal residue.
+    the target FASTA (``novel + _ANNO + _CONTAM``). Baseline ``decoy_mode='reverse'``
+    reverses each sequence preserving its C-terminal residue; opt-in
+    ``decoy_mode='tryptic-pseudo-reverse'`` preserves K/R cleavage positions.
     Never appends forward contaminants into the decoy FASTA and never strips ``B``,
     ``X``, or ``Z`` characters from headers or sequences.
     """
 
-    def __init__(self, db, db_type):
+    def __init__(self, db, db_type: str, decoy_mode: str = "reverse"):
+        if decoy_mode not in VALID_DECOY_MODES:
+            raise ValueError(
+                f"Invalid decoy_mode {decoy_mode!r}; expected one of {VALID_DECOY_MODES}"
+            )
         self.df = db
         self.type = db_type
+        self.decoy_mode = decoy_mode
         self.skipped_empty = 0
         self.seqs, self.entries = self.__get_seqs()
-        self.reversed = []
+        self.reversed: list[str] = []
         self.decoy_counts = {"novel": 0, "anno": 0, "contam": 0, "total": 0}
         self.__create_dir()
         self.path = str(pathlib.Path(__file__).resolve().parents[1])
 
     def __create_dir(self):
-        os.makedirs(f"{self.type}/Percolator", exist_ok=True)
+        pathlib.Path(f"{self.type}/Percolator").mkdir(parents=True, exist_ok=True)
 
     def __get_seqs(self):
-        seqs = []
-        entries = []
+        seqs: list[str] = []
+        entries: list[str] = []
         for record in SeqIO.parse(self.df, "fasta"):
             seq_str = str(record.seq).strip()
             if not seq_str:
@@ -76,8 +115,11 @@ class Decoy(object):
         return seqs, entries
 
     def reverse_sequences(self):
-        """Reverses the amino acid sequence of each protein, preserving the C-terminal residue."""
+        """Generate decoy sequences according to ``self.decoy_mode``."""
         self.reversed = []
+        if self.decoy_mode == "tryptic-pseudo-reverse":
+            self.reversed = [tryptic_pseudo_reverse(seq) for seq in self.seqs]
+            return self
         for seq in self.seqs:
             if len(seq) <= 1:
                 self.reversed.append(seq)
@@ -89,7 +131,7 @@ class Decoy(object):
 
     def to_fasta(self):
         """Write 1:1 ``decoy_``-prefixed FASTA records without mutating characters."""
-        out = []
+        out: list[str] = []
         counts = {"novel": 0, "anno": 0, "contam": 0, "total": 0}
         for entry, rev_seq in zip(self.entries, self.reversed):
             header = entry if entry.startswith("decoy_") else f"decoy_{entry}"
@@ -98,79 +140,19 @@ class Decoy(object):
             counts[cls] += 1
             counts["total"] += 1
         self.decoy_counts = counts
-        out_path = f"{self.type}/Percolator/{self.type}_decoy.fasta"
-        with open(out_path, "w") as fa:
-            fa.writelines(out)
+        out_path = pathlib.Path(f"{self.type}/Percolator/{self.type}_decoy.fasta")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("".join(out), encoding="utf-8")
         return self
 
 
 DecoyGenerator = Decoy
 
-
-
-class PercolatorProcessing(object):
-    def __init__(self, folder, filetype, args=None):
-        self.folder = folder
-        self.args = args
-        self.target = None
-        self.decoy = None
-        self.filetype = filetype
-
-    def create_metafiles(self):
-        """ Creates a metafile containing the paths to the mzid files, created during the peptide search step. """
-        files = os.listdir(self.folder)
-        real = []
-        decoy = []
-        for file in files:
-            if "mzid" in file:
-                if "decoy" in file:
-                    decoy.append(os.path.abspath(f"{self.folder}/{file}\n"))
-                else:
-                    real.append(os.path.abspath(f"{self.folder}/{file}\n"))
-        with open(f"{self.folder}/{self.folder}_target_metafile.txt", 'w') as out:
-            out.writelines(real)
-        with open(f"{self.folder}/{self.folder}_decoy_metafile.txt", 'w') as decoy_out:
-            decoy_out.writelines(decoy)
-        self.target = f"{self.folder}/{self.folder}_target_metafile.txt"
-        self.decoy = f"{self.folder}/{self.folder}_decoy_metafile.txt"
-        return self
-
-    def convert_to_pin(self):
-        """ Converts the mzid files to a percolator input file using the metafiles created with create_metafiles()
-        method. """
-        msgf2pin_path = "msgf2pin"
-        if self.args is not None:
-            if self.args.msgf2pin_path is not None:
-                msgf2pin_path = self.args.msgf2pin_path
-        if not os.path.exists(f"{self.folder}/Percolator"):
-            cmd_dir = f'mkdir {self.folder}/Percolator'
-            os.system(cmd_dir)
-        cmd_pin = f'{msgf2pin_path} {self.target} {self.decoy} -o {self.folder}/Percolator/{self.folder}_pin.txt' \
-                  f' -F {self.filetype}_database.fasta,{self.folder}/Percolator/{self.folder}_decoy.fasta -c 2'
-        os.system(cmd_pin)
-        return self
-
-    def percolate(self):
-        """ Runs percolator on the converted mzid files. """
-        perc_path = "percolator"
-        enz = "trypsin"
-        folder = f"{self.folder}/Percolator"
-        if self.args is not None:
-            if self.args.enzyme is not None:
-                enz = self.args.enzyme
-            if self.args.percolator_path is not None:
-                perc_path = self.args.percolator_path
-        cmd_perc = f'{perc_path} -X {self.folder}/Percolator/{self.filetype}_percolator_out.xml --tab-out ' \
-                   f'{folder}/comp_features.txt -w {folder}/feature_weights.txt -v 3 -r {folder}/pep_results.txt -m ' \
-                   f'{folder}/results_psm.txt --search-input separate --results-proteins {folder}/protein_results.txt' \
-                   f' --protein-enzyme {enz} --protein-report-duplicates --protein-report-fragments ' \
-                   f'--spectral-counting-fdr 0.01 --picked-protein auto {folder}/{self.folder}_pin.txt'
-        os.system(cmd_perc)
-        return self
-
-# os.chdir("/home/eduardo/Documents/R/R_for_proteomics/20190503_PePTID_20190530_INhAMAIS1_10uL_120min_1/")
-# perc = PercolatorProcessing("Genome", filetype="genome")
-# perc.create_metafiles().convert_to_pin()
-# perc.percolate()
-# genome_decoy = Decoy(db="genome_ORFs.fasta", db_type="Genome")
-# genome_decoy.reverse_sequences().to_fasta()
+__all__ = [
+    "VALID_DECOY_MODES",
+    "Decoy",
+    "DecoyGenerator",
+    "PercolatorProcessing",
+    "classify_fasta_header",
+    "tryptic_pseudo_reverse",
+]

@@ -380,6 +380,27 @@ _ms_parser.add_argument(
     help="Maximum number of dynamic (variable) modifications per peptide; "
     "Default: 3"
 )
+_ms_parser.add_argument(
+    "--java-mem",
+    dest="java_mem",
+    default="48G",
+    help="Java heap memory passed to MS-GF+ (-Xmx<value>, CLN-03B). Default: 48G."
+)
+_ms_parser.add_argument(
+    "--msgf-jar",
+    dest="msgf_jar",
+    type=_types.FilePath,
+    default=None,
+    help="Optional path to MSGFPlus.jar overriding dependencies/MSGF/MSGFPlus.jar (CLN-03B)."
+)
+_ms_parser.add_argument(
+    "--decoy-mode",
+    dest="decoy_mode",
+    choices=("reverse", "tryptic-pseudo-reverse"),
+    default="reverse",
+    help="Decoy sequence generation mode (METH-06). Provisional default: 'reverse' "
+    "(C-terminal-preserving reversal); use 'tryptic-pseudo-reverse' for K/R-preserving reversal."
+)
 
 # ===========
 # POSTMS MODE
