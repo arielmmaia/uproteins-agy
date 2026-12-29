@@ -125,20 +125,45 @@ def test_paired_reads_length_mismatch(tmp_path: pathlib.Path):
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-22A (Phase 4): 'testing' subparser missing from get_parsers() dict")
 def test_testing_subcommand():
-    """BUG-22A: 'testing' must be registered in the subparsers dict returned by get_parsers()."""
-    _, subparsers = cli.get_parsers()
+    """BUG-22A: 'testing' must be registered in the subparsers dict returned by get_parsers(),
+    and AssemblyTesting/MSTesting internal args must match current CLI attribute conventions."""
+    from argparse import Namespace
+    from src.testing.modes import AssemblyTesting, MSTesting
+
+    parser, subparsers = cli.get_parsers()
     assert "testing" in subparsers
+    t_args = parser.parse_args(["testing", "--outdir", "/tmp/uproteins_test_out"])
+    assert t_args.mode == "testing"
+
+    asm_ns = Namespace(outdir="/tmp/uproteins_test_out")
+    at = AssemblyTesting.__new__(AssemblyTesting)
+    at.args = asm_ns
+    at.testFolder = "/tmp/fake_test_data"
+    at._fix_args()
+    assert isinstance(asm_ns.single, list)
+    assert asm_ns.gffcompare_path == "gffcompare"
+    assert asm_ns.gffread_path == "gffread"
+
+    ms_ns = Namespace(outdir="/tmp/uproteins_test_out")
+    mt = MSTesting.__new__(MSTesting)
+    mt.args = ms_ns
+    mt.testFolder = "/tmp/fake_test_data"
+    mt._fix_args()
+    assert hasattr(ms_ns, "mass_spec")
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-22B (Phase 4): YesOrNoBooleanAction('') returns True and --genbank is unused")
 def test_cli_safety_and_flags():
-    """BUG-22B: YesOrNoBooleanAction must reject empty string '' instead of evaluating to True."""
+    """BUG-22B: YesOrNoBooleanAction must reject empty string '' instead of evaluating to True,
+    and src/main.py must not use unquoted os.system() calls."""
     import argparse
+    import src.main as main_mod
 
     p = argparse.ArgumentParser()
     p.add_argument("--flag", action=_types.YesOrNoBooleanAction, default=False)
     with pytest.raises(SystemExit):
         p.parse_args(["--flag", ""])
+    assert p.parse_args(["--flag", "YES"]).flag is True
+    assert p.parse_args(["--flag", "NO"]).flag is False
+    assert "os.system(" not in inspect.getsource(main_mod)

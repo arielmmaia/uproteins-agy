@@ -191,9 +191,10 @@ class YesOrNoBooleanAction(argparse.Action):
         )
 
     def __call__(self, parser, namespace, values, option_string=None):
-        if 'YES'.startswith(values.upper()):   # pyright: ignore
+        val = str(values).strip().upper() if values is not None else ""
+        if val and 'YES'.startswith(val):
             setattr(namespace, self.dest, True)
-        elif 'NO'.startswith(values.upper()):  # pyright: ignore
+        elif val and 'NO'.startswith(val):
             setattr(namespace, self.dest, False)
         else:
             parser.error(

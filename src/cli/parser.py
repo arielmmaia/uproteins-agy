@@ -164,17 +164,16 @@ _database_parser.add_argument(
 )
 _database_parser.add_argument(
     "--starts",
-    help="The start codons that should be used for the six and three "
-    "frame translation. By default, the NCBI bacterial genetic code is "
-    "used. Space separated list.",
+    help="Start codons used for six- and three-frame translation (comma-separated list; "
+    "provisional default: 7 NCBI Table 11 codons TTG,CTG,ATT,ATC,ATA,ATG,GTG).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TTG,CTG,ATT,ATC,ATA,ATG,GTG'
 )
 _database_parser.add_argument(
     "--stops",
-    help="The stop codons that should be used for the six and three frame "
-    "translation. Space separated list.",
+    help="Stop codons used for six- and three-frame translation (comma-separated list; "
+    "default: TAA,TAG,TGA).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TAA,TAG,TGA'
@@ -439,40 +438,47 @@ _postms_parser.add_argument(
 )
 _postms_parser.add_argument(
     "--genbank",
-    help="Path to the genbank file. If this is abscent, search for ORFs "
-    "inside ncRNAs is not going to be performed.",
+    help="[DEPRECATED / UNUSED] Legacy GenBank path option; currently ignored by postms "
+    "(emits a runtime warning if supplied).",
     type=_types.FilePath
 )
 _postms_parser.add_argument(
     "--gff",
-    help="Path to a GFF file",
+    help="Optional path to a reference GFF3 file.",
     type=_types.FilePath
 )
 _postms_parser.add_argument(
+    "--enzyme",
+    dest="enzyme",
+    default=None,
+    help="Percolator --protein-enzyme name or MS-GF+ enzyme ID (BUG-19B). When omitted, "
+    "automatically recovered from run_manifest.json ms stage or defaults to 'trypsinp'."
+)
+_postms_parser.add_argument(
     "--pep",
-    help="Posterior Error Probability (PEP) cutoff for percolator output.",
+    help="Posterior Error Probability (PEP) cutoff applied to Percolator PSM and peptide "
+    "tables (default: 1.0, i.e. disabled). Note: the 2024 Scientific Reports Tier 1-4 "
+    "stratification (HC + q/PEP + 3-replicate rule) is downstream analysis.",
     type=float,
     default=1.0
 )
 _postms_parser.add_argument(
     "--qvalue",
-    help="Q-Value cutoff for percolator output",
+    help="Q-value FDR cutoff for Percolator PSM and peptide tables (default: 0.01).",
     type=float,
     default=0.01
 )
 _postms_parser.add_argument(
     "--starts",
-    help="The start codons that should be used for the six and three "
-    "frame translation. By default, the NCBI bacterial genetic code is "
-    "used. Space separated list.",
+    help="Start codons used for upstream extension (comma-separated list; "
+    "provisional default: 7 NCBI Table 11 codons TTG,CTG,ATT,ATC,ATA,ATG,GTG).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TTG,CTG,ATT,ATC,ATA,ATG,GTG'
-    )
+)
 _postms_parser.add_argument(
     "--stops",
-    help="The stop codons that should be used for the six and three frame "
-    "translation. Space separated list.",
+    help="Stop codons used for upstream extension (comma-separated list; default: TAA,TAG,TGA).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TAA,TAG,TGA'
@@ -662,6 +668,7 @@ def get_parsers() -> tuple[
         'ms': _ms_parser,
         'postms': _postms_parser,
         'validate': _validate_parser,
+        'testing': _testing_parser,
         'metrics': _metrics_parser,
     }
 

@@ -142,13 +142,13 @@ class AssemblyTesting(PipelineTesting):
 
     def _fix_args(self):
         self.args.gtf = f'{self.testFolder}/test_gtf.gtf'
-        self.args.single = f'{self.testFolder}/testing_reads.fastq'
+        self.args.single = [f'{self.testFolder}/testing_reads.fastq']
         self.args.genome = f'{self.testFolder}/testing_genome.fasta'
         self.args.strandness = 'F'
         self.args.reads1 = None
         self.args.reads2 = None
-        self.args.gff_compare_path = None
-        self.args.gffread_path = None
+        self.args.gffcompare_path = 'gffcompare'
+        self.args.gffread_path = 'gffread'
 
     def test(self):
         if self.args.skip_assembly == 'FALSE':
@@ -257,7 +257,8 @@ class MSTesting(PipelineTesting):
         self.__move_test_files()
 
     def _fix_args(self):
-        self.args.Mass_spec = f'{self.testFolder}/mzml/'
+        self.args.mass_spec = f'{self.testFolder}/mzml/'
+        self.args.Mass_spec = self.args.mass_spec
         self.args.transcriptome = True
 
     def __move_test_files(self):
