@@ -30,10 +30,8 @@ from src.assembly import TranscriptAssembly, CompareTranscripts, ReadMapper
 from src.master import Archives
 from src.database import Database
 from src.postprocess import ResultsSummarizer
-from src.testing import PipelineTesting
 from src.pipelines import PostMSPipeline, ValidatePipeline
 from src.sequtils.__helpers import ExternalAssemblyError
-from src.metrics import Metrics
 
 
 pypath = sys.path[0]
@@ -79,6 +77,7 @@ def run_workflow(
             arxivs.RNASequences = sequences
 
     elif mode == "testing":
+        from src.testing import PipelineTesting
         testing = PipelineTesting(args)
         testing.run()
 
@@ -146,6 +145,7 @@ def run_workflow(
         summ.save()
 
     elif mode == 'metrics':
+        from src.metrics import Metrics
         metrics = Metrics(args=args)
         metrics.count_sequences()
         metrics.plot_aa_dist()

@@ -26,28 +26,27 @@ from importlib import resources as rsrc
 
 import pytest
 
-from tests import resources
+try:
+    from tests import resources
+except ImportError:
+    resources = None
+
+from tests.fixtures.synthetic import SyntheticWorkspace, build_synthetic_workspace
+
+
+@pytest.fixture
+def synthetic_workspace(tmp_path: pathlib.Path) -> SyntheticWorkspace:
+    """Return a clean pure-Python synthetic workspace for Tier 1 unit tests."""
+    return build_synthetic_workspace(tmp_path / "synthetic")
 
 
 @pytest.fixture(scope='module')
 def data(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
-    """Return a module-scoped temp path to a dir containing test data.
-    The organization is as follows:
-    .. code-block:: text
-        data/
-        ├─ results/
-        ├─ mzml/
-        ├─ assembled.gtf
-        ├─ ERR262980.fastq
-        ├─ ERR262982.fastq
-        ├─ ERR262983.fastq
-        ├─ genome.fasta
-        ├─ mtb.gb
-        ├─ mtb.gtf
-        ├─ proteome.fasta
-        ├─ rrna.fna
-        └─ transcripts.fasta
+    """Return a module-scoped temp path to a dir containing historical Mtb test data.
+    Skips cleanly when gitignored ``tests/resources`` is not installed.
     """
+    if resources is None:
+        pytest.skip("Historical tests/resources fixture is not present in this checkout")
     data = rsrc.files(resources)
     data_dir = tmp_path_factory.mktemp('data')
     shutil.copytree(data, data_dir, dirs_exist_ok=True)  # pyright: ignore

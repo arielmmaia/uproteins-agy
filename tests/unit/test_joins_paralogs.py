@@ -1,0 +1,93 @@
+# Copyright © 2025 CPBMF-Lab / uProteInS contributors
+# Licensed under GPL-3.0-or-later
+
+"""Tier 1 unit tests for paralog retention, exact non-regex joins, and LinkData/TSVConverter.
+
+Tickets covered: BUG-07, BUG-11, BUG-14A, BUG-14B.
+"""
+
+from __future__ import annotations
+
+import inspect
+import pathlib
+
+import pandas as pd
+import pytest
+
+from src.postprocess.extinfo import ExtendedInformation
+from src.postprocess.specfilt import Coordinator
+from src.postprocess.utils import TSVConverter
+from src.sequtils.orflib import ORF, ORFCollection
+from src.sequtils.postsearch.formatdata import LinkData
+
+
+@pytest.mark.unit
+@pytest.mark.xfail(strict=True, reason="BUG-07 (Phase 2): ExtendedInformation.extract_spectra drops duplicates on (SpecFile, ScanNum), deleting paralogs")
+def test_paralog_retention(tmp_path: pathlib.Path):
+    """BUG-07: Two paralogous novel smORFs supported by the same (SpecFile, ScanNum)
+    must BOTH be retained (deduplicating on (SpecFile, ScanNum, orf_id))."""
+    df_path = tmp_path / "results_02.tsv"
+    pd.DataFrame([
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 42, "Protein": "gORF__1_1-60_forward",
+            "Genome Coordinates": "1-60", "Fixed Peptides": "MPEPTIDEK",
+            "ORF Sequence": "MPEPTIDEKAAA",
+        },
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 42, "Protein": "gORF__2_5001-5060_forward",
+            "Genome Coordinates": "5001-5060", "Fixed Peptides": "MPEPTIDEK",
+            "ORF Sequence": "MPEPTIDEKAAA",
+        },
+    ]).to_csv(df_path, sep="\t", index=False)
+
+    o1 = ORF(name="gORF__1_1-60_forward", start=1, end=60, strand="forward", seq="MPEPTIDEKAAA", free_energy=-5.0, shine="Present")
+    o2 = ORF(name="gORF__2_5001-5060_forward", start=5001, end=5060, strand="forward", seq="MPEPTIDEKAAA", free_energy=-5.0, shine="Present")
+    alts = {
+        "60": ORFCollection().add_orfs([o1]),
+        "5060": ORFCollection().add_orfs([o2]),
+    }
+    ext = ExtendedInformation(alternatives=alts, results=str(df_path))
+    ext.extract_spectra()
+    assert len(ext.results) == 2, f"Paralog deleted! Only {len(ext.results)} row survived"
+
+
+@pytest.mark.unit
+@pytest.mark.xfail(strict=True, reason="BUG-11 (Phase 2): extinfo.py and specfilt.py use regex .str.contains() on bare stop digits and protein IDs")
+def test_exact_joins_no_regex():
+    """BUG-11: Neither ExtendedInformation.extract_spectra nor Coordinator.add_information
+    may use .str.contains() on bare coordinate digits or unescaped protein IDs."""
+    ext_src = inspect.getsource(ExtendedInformation.extract_spectra)
+    coord_src = inspect.getsource(Coordinator.add_information)
+    assert ".str.contains(" not in ext_src, "ExtendedInformation still uses .str.contains()"
+    assert ".str.contains(" not in coord_src, "Coordinator still uses .str.contains()"
+
+
+@pytest.mark.unit
+@pytest.mark.xfail(strict=True, reason="BUG-14A (Phase 1): TSVConverter converts decoy .mzid files too")
+def test_tsv_converter_target_only():
+    """BUG-14A: TSVConverter.convert_files must exclude decoy .mzid files."""
+    src_code = inspect.getsource(TSVConverter.convert_files)
+    assert "decoy" in src_code.lower(), "TSVConverter does not exclude decoy .mzid files"
+
+
+@pytest.mark.unit
+@pytest.mark.xfail(strict=True, reason="BUG-14B (Phase 1): LinkData uses brittle SII/pos1-5 parsing and capitalized 'Decoy' filter")
+def test_linkdata_exact_join(tmp_path: pathlib.Path):
+    """BUG-14B: LinkData must recover SpecFile even with extra DB tokens in PSMId
+    and filter lowercase decoy_ entries rather than only capital 'Decoy'."""
+    perc_tsv = tmp_path / "utps.tsv"
+    perc_tsv.write_text(
+        "PSMId\tscore\tq-value\tposterior_error_prob\tpeptide\tproteinIds\n"
+        "sample1_genome_database_SII_96_1_96_2_1\t5.0\t0.001\t0.001\tR.PEPTIDEK.G\tgORF_1\n"
+    )
+    msgf_tsv = tmp_path / "msgf.tsv"
+    msgf_tsv.write_text(
+        "#SpecFile\tSpecID\tScanNum\tFragMethod\tPrecursor\tIsotopeError\tPrecursorError(ppm)\tCharge\tPeptide\tProtein\tDeNovoScore\tMSGFScore\tSpecEValue\tEValue\n"
+        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tPEPTIDEK\tgORF_1(pre=R,post=G)\t80\t70\t1e-10\t1e-5\n"
+        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tPEPTIDEK\tdecoy_gORF_1(pre=R,post=G)\t80\t70\t1e-10\t1e-5\n"
+    )
+    out = tmp_path / "linked"
+    LinkData(str(perc_tsv), str(msgf_tsv)).filter_msgf(str(out))
+    linked = pd.read_csv(f"{out}.tsv", sep="\t")
+    assert len(linked) == 1, f"Expected 1 target row in linked.tsv, got {len(linked)}"
+    assert not linked["Protein"].str.contains("decoy_").any()

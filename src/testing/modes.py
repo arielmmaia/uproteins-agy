@@ -24,7 +24,6 @@ import pandas as pd
 
 from src.database import database_generator as dg
 from src import peptide_search as ps
-from src import results_new_approach as pms
 from .testargs import TestArgs
 from ..assembly import TranscriptAssembly, CompareTranscripts, ReadMapper
 from ..master import Archives
@@ -568,6 +567,7 @@ class PipelineTestingOld(object):
             transcriptome.peptide_filtering()
 
     def test_postms(self):
+        from legacy.src import results_new_approach as pms
         args = self.args
         pms.merge_databases()
         genome_results = pms.Results("Genome", "genome", "genome_database.fasta")

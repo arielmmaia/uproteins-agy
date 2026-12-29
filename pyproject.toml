@@ -43,6 +43,9 @@ markers = [
     "validate: mark as validate step test",
     "fullrun: mark as a full run test",
     "parser: mark as a parser test",
+    "unit: Tier 1 pure-Python unit and contract test (no external binaries)",
+    "requires_tools: Tier 2 integration test requiring external bioinformatics binaries",
+    "requires_resources: test requiring archived historical tests/resources dataset",
 ]
 
 [build-system]

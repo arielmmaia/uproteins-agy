@@ -25,12 +25,19 @@ import pandas as pd
 import pytest
 
 from src import uproteins
-from tests import resources
+try:
+    from tests import resources
+except ImportError:
+    resources = None
 
 
 # Since the validate method requires a venv, it is not being run at the moment
 @pytest.mark.fullrun
+@pytest.mark.requires_resources
+@pytest.mark.requires_tools
 def test_full_run(tmp_path):
+    if resources is None:
+        pytest.skip("Historical tests/resources fixture is not present in this checkout")
     genome = rsrc.files(resources).joinpath("genome.fasta")
     proteome = rsrc.files(resources).joinpath("proteome.fasta")
     gtf = rsrc.files(resources).joinpath("mtb.gtf")
@@ -190,9 +197,13 @@ def test_full_run(tmp_path):
 
 
 @pytest.mark.fullrun
+@pytest.mark.requires_resources
+@pytest.mark.requires_tools
 def test_external_assembly(tmp_path):
-    assembled = rsrc.files(resources).joinpath("assembled.gtf")
-    transcripts = rsrc.files(resources).joinpath("transcripts.fasta")
+    if resources is None:
+        pytest.skip("Historical tests/resources fixture is not present in this checkout")
+    assembled = rsrc.files(resources).joinpath("results/assembled.gtf")
+    transcripts = rsrc.files(resources).joinpath("results/HISAT/transcripts.fasta")
     genome = rsrc.files(resources).joinpath("genome.fasta")
     proteome = rsrc.files(resources).joinpath("proteome.fasta")
     gtf = rsrc.files(resources).joinpath("mtb.gtf")
