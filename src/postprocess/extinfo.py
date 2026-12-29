@@ -101,7 +101,17 @@ class ExtendedInformation(object):
             for tok in toks:
                 token_to_rows.setdefault(tok, []).append(row_idx)
 
-        frames: list[pd.DataFrame] = []
+        out_indices: list[int] = []
+        ext_orfs: list[object] = []
+        ext_seqs: list[object] = []
+        ext_energies: list[object] = []
+        ext_sds: list[object] = []
+        ext_coords: list[str] = []
+        has_dual_flags = False
+        has_adm_flags = False
+        dual_flags: list[object] = []
+        adm_flags: list[object] = []
+
         for _stop, collection in self.alternatives.items():
             orfs = list(collection)
             if not orfs:
@@ -124,32 +134,41 @@ class ExtendedInformation(object):
             if not matched_indices:
                 continue
 
-            locus_df = self.results.iloc[matched_indices]
+            n_rows = len(matched_indices)
             dual_conflict = getattr(collection, "dual_start_conflict", None)
             admiss_conflict = getattr(collection, "peptide_admissibility_conflict", None)
+            if dual_conflict is not None:
+                has_dual_flags = True
+            if admiss_conflict is not None:
+                has_adm_flags = True
 
             for priority in target_priorities:
-                sub = locus_df.copy()
-                n_rows = len(sub)
                 priority_seq = (
                     priority.proteinSequence
                     if priority.proteinSequence is not None
                     else priority.seq
                 )
                 priority_coords = f"{priority.start}-{priority.end}"
-                sub.insert(min(3, len(sub.columns)), "Extended ORF", [priority.name] * n_rows)
-                sub.insert(min(4, len(sub.columns)), "Extended Sequence", [priority_seq] * n_rows)
-                sub.insert(min(5, len(sub.columns)), "Free Energy", [priority.freeEnergy] * n_rows)
-                sub.insert(min(6, len(sub.columns)), "Shine Dalgarno", [priority.shineDalgarno] * n_rows)
-                sub.insert(min(7, len(sub.columns)), "Extended Coordinates", [priority_coords] * n_rows)
-                if dual_conflict is not None:
-                    sub["dual_start_conflict"] = bool(dual_conflict)
-                if admiss_conflict is not None:
-                    sub["peptide_admissibility_conflict"] = bool(admiss_conflict)
-                frames.append(sub)
+                out_indices.extend(matched_indices)
+                ext_orfs.extend([priority.name] * n_rows)
+                ext_seqs.extend([priority_seq] * n_rows)
+                ext_energies.extend([priority.freeEnergy] * n_rows)
+                ext_sds.extend([priority.shineDalgarno] * n_rows)
+                ext_coords.extend([priority_coords] * n_rows)
+                dual_flags.extend([bool(dual_conflict) if dual_conflict is not None else False] * n_rows)
+                adm_flags.extend([bool(admiss_conflict) if admiss_conflict is not None else False] * n_rows)
 
-        if frames:
-            new_df = pd.concat(frames, ignore_index=True)
+        if out_indices:
+            new_df = self.results.iloc[out_indices].copy().reset_index(drop=True)
+            new_df.insert(min(3, len(new_df.columns)), "Extended ORF", ext_orfs)
+            new_df.insert(min(4, len(new_df.columns)), "Extended Sequence", ext_seqs)
+            new_df.insert(min(5, len(new_df.columns)), "Free Energy", ext_energies)
+            new_df.insert(min(6, len(new_df.columns)), "Shine Dalgarno", ext_sds)
+            new_df.insert(min(7, len(new_df.columns)), "Extended Coordinates", ext_coords)
+            if has_dual_flags:
+                new_df["dual_start_conflict"] = dual_flags
+            if has_adm_flags:
+                new_df["peptide_admissibility_conflict"] = adm_flags
             dedup_cols = [c for c in ("SpecFile", "ScanNum", "Extended ORF") if c in new_df.columns]
             if dedup_cols:
                 new_df = new_df.drop_duplicates(subset=dedup_cols, keep="first").reset_index(drop=True)

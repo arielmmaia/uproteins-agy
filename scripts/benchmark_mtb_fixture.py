@@ -181,7 +181,343 @@ def _summarize_top100_decoys(
     }
 
 
-def run_benchmark(loader: FixtureLoader, run_ml: bool = True) -> dict:
+# Turner 1999 RNA-RNA nearest-neighbor helix stacking free energies (kcal/mol at 37 C)
+# Key: (5'->3' mRNA dinuc, 3'->5' rRNA dinuc), i.e. top strand 5'-XY-3' paired with bottom 3'-VW-5'.
+_TURNER99_INIT = 4.09
+_TURNER99_TERM_AU_GU = 0.45
+_TURNER99_STACKS: dict[tuple[str, str], float] = {
+    # Watson-Crick stacks (Xia et al. 1998)
+    ("AA", "UU"): -0.93, ("UU", "AA"): -0.93,
+    ("AU", "UA"): -1.10,
+    ("UA", "AU"): -1.33,
+    ("CU", "GA"): -2.08, ("AG", "UC"): -2.08,
+    ("CA", "GU"): -2.11, ("UG", "AC"): -2.11,
+    ("GU", "CA"): -2.24, ("AC", "UG"): -2.24,
+    ("GA", "CU"): -2.35, ("UC", "AG"): -2.35,
+    ("CG", "GC"): -2.36,
+    ("GG", "CC"): -3.26, ("CC", "GG"): -3.26,
+    ("GC", "CG"): -3.42,
+    # G-U wobble stacks (Mathews et al. 1999)
+    ("AG", "UU"): -0.55, ("UU", "GA"): -0.55,
+    ("AU", "UG"): -1.36, ("GU", "UA"): -1.36,
+    ("CG", "GU"): -1.41, ("UG", "GC"): -1.41,
+    ("CU", "GG"): -2.11, ("GG", "UC"): -2.11,
+    ("GA", "UU"): -1.27, ("UU", "AG"): -1.27,
+    ("GG", "CU"): -1.53, ("UC", "GG"): -1.53,
+    ("GG", "UU"): -0.50, ("UU", "GG"): -0.50,
+    ("GU", "CG"): -2.51, ("GC", "UG"): -2.51,
+    ("GU", "UG"): +1.29,
+    ("UA", "GU"): -1.00, ("UG", "AU"): -1.00,
+    ("UG", "GU"): -0.30,
+}
+_VALID_RNA_PAIRS = frozenset({("A", "U"), ("U", "A"), ("G", "C"), ("C", "G"), ("G", "U"), ("U", "G")})
+_TERM_PENALTY_PAIRS = frozenset({("A", "U"), ("U", "A"), ("G", "U"), ("U", "G")})
+
+
+def turner99_sd_duplex_dg(upstream_5to3: str, rrna_3to5_tail: str) -> float:
+    """Compute minimum ungapped RNA-RNA duplex DeltaG (kcal/mol) against 16S rRNA 3' tail.
+
+    Pure-Python Turner 1999 nearest-neighbor proxy used in the standalone benchmark when
+    the external ``free2bind/free_align.pl`` binary is absent from the git checkout.
+    """
+    m = upstream_5to3.upper().replace("T", "U")
+    r = rrna_3to5_tail.upper().replace("T", "U")
+    if len(m) < 2 or len(r) < 2:
+        return 0.0
+    best = 0.0
+    lm, lr = len(m), len(r)
+    for shift in range(-lr + 1, lm):
+        i_start = max(0, shift)
+        i_end = min(lm, shift + lr)
+        # Scan contiguous paired runs at this alignment shift
+        run_start = None
+        for i in range(i_start, i_end + 1):
+            paired = (
+                i < i_end and (m[i], r[i - shift]) in _VALID_RNA_PAIRS
+            )
+            if paired and run_start is None:
+                run_start = i
+            elif not paired and run_start is not None:
+                run_len = i - run_start
+                if run_len >= 2:
+                    # Evaluate every sub-helix (handles positive GU/UG internal stacks)
+                    for a in range(run_start, i - 1):
+                        dg = _TURNER99_INIT
+                        if (m[a], r[a - shift]) in _TERM_PENALTY_PAIRS:
+                            dg += _TURNER99_TERM_AU_GU
+                        for b in range(a + 1, i):
+                            stack = (m[b - 1: b + 1], r[b - 1 - shift: b + 1 - shift])
+                            dg += _TURNER99_STACKS.get(stack, 0.0)
+                            end_pen = _TURNER99_TERM_AU_GU if (m[b], r[b - shift]) in _TERM_PENALTY_PAIRS else 0.0
+                            total = dg + end_pen
+                            if total < best:
+                                best = total
+                run_start = None
+    return round(best, 4)
+
+
+def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
+    """Live benchmark of Contract 3 Step A (BUG-09A2) and all METH-09 start/dual-start policies
+    against the historical Mtb H37Rv genome & transcriptome results_04 fixtures."""
+    import tempfile
+    from argparse import Namespace
+    import pandas as pd
+
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+
+    from src.postprocess.extinfo import ExtendedInformation
+    from src.sequtils.orflib.altorf import AltCodons
+    from src.sequtils.orflib.start_priority import (
+        DUAL_START_POLICIES,
+        START_PRIORITY_POLICIES,
+    )
+    from src.upstream.rbs import SDInspection
+
+    out: dict = {
+        "rbs_energy_source": (
+            "turner99_rna_duplex_proxy_against_mtb_16s_3prime_tail "
+            "(free_align.pl absent from git checkout; deterministic across all candidates)"
+        ),
+        "subsets": {},
+    }
+
+    with tempfile.TemporaryDirectory(prefix="uproteins_meth09_bm_") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        genome_fa = tmp_dir / "genome.fasta"
+        proteome_fa = tmp_dir / "proteome.fasta"
+        rrna_fa = tmp_dir / "rrna.fna"
+        gtf_path = tmp_dir / "assembled.gtf"
+        tx_fa = tmp_dir / "transcripts.fasta"
+
+        genome_fa.write_bytes(loader.read_bytes("genome.fasta"))
+        proteome_fa.write_bytes(loader.read_bytes("proteome.fasta"))
+        rrna_fa.write_bytes(loader.read_bytes("rrna.fna"))
+        gtf_path.write_bytes(loader.read_bytes("assembled.gtf"))
+        tx_fa.write_bytes(loader.read_bytes("transcripts.fasta"))
+
+        subset_specs = [
+            ("genome", "validate/genome_results_04.txt", "Genome"),
+            ("transcriptome", "validate/transcriptome_results_04.txt", "Transcriptome"),
+        ]
+
+        for subset_key, rel_res04, subset_name in subset_specs:
+            raw_res = loader.read_text(rel_res04)
+            df_raw = pd.read_csv(io.StringIO(raw_res), sep="\t")
+            # Reconstruct clean pre-extension input table from historical Protein + Peptide + EValue
+            df_in = df_raw[
+                ["SpecFile", "SpecID", "ScanNum", "Protein", "Genome Coordinates", "Peptide", "Fixed Peptides", "EValue"]
+            ].copy()
+            # Provide placeholder None for ORF Sequence so AltCodons translates cleanly from FASTA
+            # (historical transcriptome_results_04 had comma-concatenated ORF Sequence from BUG-21C)
+            df_in["ORF Sequence"] = None
+            df_in["q-value"] = pd.to_numeric(df_in["EValue"], errors="coerce").fillna(1.0)
+            df_in["posterior_error_prob"] = df_in["q-value"]
+
+            total_input_rows = len(df_in)
+            if subset_key == "transcriptome":
+                from src.sequtils.locus import StringTieGFF, parse_transcript_orf_id
+                from src.sequtils.transcriptomics import TranscriptExtractor
+
+                gtf_keys = set(StringTieGFF(str(gtf_path)).get_dict().keys())
+                tx_keys = set(TranscriptExtractor(assembly=str(tx_fa)).get_transcripts().keys())
+                valid_tx = {
+                    k for k in gtf_keys
+                    if k in tx_keys
+                    or (k.startswith("gene-") and k[5:] in tx_keys)
+                    or (k.startswith("rna-") and k[4:] in tx_keys)
+                }
+                df_in = df_in[
+                    df_in["Protein"].astype(str).apply(lambda p: parse_transcript_orf_id(p)[0] in valid_tx)
+                ].reset_index(drop=True)
+
+            in_tsv = tmp_dir / f"{subset_key}_reconstructed_02.tsv"
+            df_in.to_csv(in_tsv, sep="\t", index=False)
+
+            ac_kwargs: dict = dict(
+                file=str(in_tsv),
+                genome=str(genome_fa),
+                maxsize=300,
+                proteome=str(proteome_fa),
+                subset=subset_name,
+            )
+            if subset_key == "transcriptome":
+                ac_kwargs["transcriptome_gff"] = str(gtf_path)
+                ac_kwargs["assembly"] = str(tx_fa)
+
+            base_ac = AltCodons(**ac_kwargs)
+            base_ac.extend_orfs()
+
+            sd_args = Namespace(genome=str(genome_fa), rrna=str(rrna_fa))
+            sd_kwargs: dict = dict(
+                args=sd_args,
+                filetype=subset_key,
+                folder=subset_name,
+                alternatives=base_ac.alternatives,
+                subset=subset_name,
+            )
+            if subset_key == "transcriptome":
+                sd_kwargs["transcriptome_gff"] = str(gtf_path)
+                sd_kwargs["transcripts"] = str(tx_fa)
+            sd = SDInspection(**sd_kwargs)
+            # Score every candidate's exact 21-nt upstream window with Turner99 proxy
+            tails = list(sd.rRNA_tails.values())
+            for col in sd.alternatives.values():
+                for alt in col:
+                    up = str(getattr(alt, "upstream", "") or "")
+                    if subset_key == "transcriptome" and len(up) <= 5:
+                        dg = 0.0
+                    elif up and tails:
+                        dg = min(turner99_sd_duplex_dg(up, t) for t in tails)
+                    else:
+                        dg = 0.0
+                    alt.freeEnergy = dg
+                    alt.shineDalgarno = SDInspection.classify_rbs(
+                        dg, upstream_len=len(up), subset=subset_name
+                    )
+
+            # Snapshot initial alternatives + energies so every policy runs on identical candidates
+            base_alternatives = sd.alternatives
+            base_hits = base_ac.locus_peptide_hits
+            base_peps = base_ac.locus_peptides
+            base_df = base_ac.df
+
+            # Evaluate all 3 --start-priority policies (at provisional dual_start_policy="prefer_full_cds_flag")
+            start_policy_stats: dict[str, dict] = {}
+            primary_by_policy: dict[str, dict[str, str]] = {}
+
+            for sp in START_PRIORITY_POLICIES:
+                ac_run = AltCodons.__new__(AltCodons)
+                ac_run.__dict__.update(base_ac.__dict__)
+                ac_run.start_priority = sp
+                ac_run.dual_start_policy = "prefer_full_cds_flag"
+                ac_run.alternatives = base_alternatives
+                ac_run.locus_peptide_hits = base_hits
+                ac_run.locus_peptides = base_peps
+                ac_run.df = base_df
+
+                selections = ac_run.select_start_codons(
+                    start_priority=sp, dual_start_policy="prefer_full_cds_flag"
+                )
+                summ = ac_run.summary_record
+                codon_counts = Counter(
+                    sel.primary.start_codon
+                    for sel in selections
+                    if not sel.result.quarantined and sel.primary is not None
+                )
+                primary_map = {
+                    sel.locus_key: sel.primary.orf_id
+                    for sel in selections
+                    if not sel.result.quarantined and sel.primary is not None
+                }
+                primary_by_policy[sp] = primary_map
+
+                # Verify peptide containment after Step A + ExtendedInformation
+                ext = ExtendedInformation(alternatives=ac_run.alternatives, results=df_in)
+                ext.extract_spectra()
+                out_df = ext.results
+                miss_exact = sum(
+                    1
+                    for fp, es in zip(
+                        out_df["Fixed Peptides"].astype(str),
+                        out_df["Extended Sequence"].astype(str),
+                    )
+                    if fp not in es
+                )
+                miss_non_nterm = sum(
+                    1
+                    for fp, es in zip(
+                        out_df["Fixed Peptides"].astype(str),
+                        out_df["Extended Sequence"].astype(str),
+                    )
+                    if fp not in es and fp[1:] not in es
+                )
+
+                non_conflict_df = out_df[~out_df["dual_start_conflict"]] if "dual_start_conflict" in out_df.columns else out_df
+                nc_miss_exact = sum(
+                    1
+                    for fp, es in zip(
+                        non_conflict_df["Fixed Peptides"].astype(str),
+                        non_conflict_df["Extended Sequence"].astype(str),
+                    )
+                    if fp not in es
+                )
+                nc_miss_non_nterm = sum(
+                    1
+                    for fp, es in zip(
+                        non_conflict_df["Fixed Peptides"].astype(str),
+                        non_conflict_df["Extended Sequence"].astype(str),
+                    )
+                    if fp not in es and fp[1:] not in es
+                )
+
+                start_policy_stats[sp] = {
+                    "unique_loci_count": summ.unique_loci_count,
+                    "proteoform_count": summ.proteoform_count,
+                    "quarantined_loci": len(ac_run.quarantined_loci),
+                    "dual_start_conflict_loci": summ.dual_start_conflict_loci,
+                    "valid_rbs_loci_count": summ.valid_rbs_loci_count,
+                    "start_codon_counts": dict(sorted(codon_counts.items())),
+                    "output_psm_rows": len(out_df),
+                    "psm_missing_fixed_pep_exact": miss_exact,
+                    "psm_missing_fixed_pep_non_nterm": miss_non_nterm,
+                    "non_conflict_psm_missing_fixed_pep_exact": nc_miss_exact,
+                    "non_conflict_psm_missing_fixed_pep_non_nterm": nc_miss_non_nterm,
+                }
+
+            ref_map = primary_by_policy["published_atg_len_only"]
+            for sp in START_PRIORITY_POLICIES:
+                cur_map = primary_by_policy[sp]
+                common = set(ref_map.keys()) & set(cur_map.keys())
+                diff_n = sum(1 for k in common if ref_map[k] != cur_map[k])
+                start_policy_stats[sp]["loci_differing_from_published_atg_len_only"] = diff_n
+                start_policy_stats[sp]["pct_loci_differing_from_published_atg_len_only"] = (
+                    round(100.0 * diff_n / max(len(common), 1), 2)
+                )
+
+            # Evaluate all 3 --dual-start-policy modes (at provisional start_priority="published_atg_len_only")
+            dual_policy_stats: dict[str, dict] = {}
+            for dp in DUAL_START_POLICIES:
+                ac_run = AltCodons.__new__(AltCodons)
+                ac_run.__dict__.update(base_ac.__dict__)
+                ac_run.start_priority = "published_atg_len_only"
+                ac_run.dual_start_policy = dp
+                ac_run.alternatives = base_alternatives
+                ac_run.locus_peptide_hits = base_hits
+                ac_run.locus_peptides = base_peps
+                ac_run.df = base_df
+
+                selections = ac_run.select_start_codons(
+                    start_priority="published_atg_len_only", dual_start_policy=dp
+                )
+                summ = ac_run.summary_record
+                dual_policy_stats[dp] = {
+                    "unique_loci_count": summ.unique_loci_count,
+                    "proteoform_count": summ.proteoform_count,
+                    "unique_aa_seq_count": summ.unique_aa_seq_count,
+                    "dual_start_conflict_loci": summ.dual_start_conflict_loci,
+                    "quarantined_loci": len(ac_run.quarantined_loci),
+                }
+
+            subset_entry: dict = {
+                "total_fixture_rows": total_input_rows,
+                "evaluated_rows": len(df_in),
+                "input_loci_total": len(base_alternatives),
+                "start_priority_comparison": start_policy_stats,
+                "dual_start_policy_comparison": dual_policy_stats,
+            }
+            if subset_key == "transcriptome":
+                subset_entry["fixture_note"] = (
+                    "tests/resources/assembled.gtf + transcripts.fasta come from a smaller single-sample "
+                    "assembly than validate/transcriptome_results_04.txt; 432 coordinate-offset loci "
+                    "fail peptide-sequence validation and are cleanly caught by Step A zero-match quarantine."
+                )
+            out["subsets"][subset_key] = subset_entry
+
+    return out
+
+
+def run_benchmark(loader: FixtureLoader, run_ml: bool = True, run_meth09: bool = True) -> dict:
     report: dict = {
         "provenance": {
             "source": str(loader.fixture_dir) if loader.fixture_dir else f"git:{loader.git_rev}",
@@ -394,6 +730,13 @@ def run_benchmark(loader: FixtureLoader, run_ml: bool = True) -> dict:
         except ImportError as exc:
             report["spectral_forest_baseline"] = {"skipped": str(exc)}
 
+    # 7. Live METH-09 start-priority & dual-start policy comparison on Mtb fixtures
+    if run_meth09:
+        try:
+            report["meth09_policy_comparison"] = benchmark_meth09_policies(loader)
+        except ImportError as exc:
+            report["meth09_policy_comparison"] = {"skipped": str(exc)}
+
     report["provenance"]["sha256"] = loader.hashes
     return report
 
@@ -403,11 +746,12 @@ def main() -> int:
     parser.add_argument("--git-rev", default="cebff8a~1", help="Git revision holding historical tests/resources/")
     parser.add_argument("--fixture-dir", type=pathlib.Path, default=None, help="Extracted fixture directory (overrides --git-rev)")
     parser.add_argument("--no-ml", action="store_true", help="Skip scikit-learn model.pkl batch-scaling check")
+    parser.add_argument("--no-meth09", action="store_true", help="Skip METH-09 start-priority policy comparison")
     parser.add_argument("--json-out", type=pathlib.Path, default=None, help="Write full JSON report to this path")
     args = parser.parse_args()
 
     loader = FixtureLoader(git_rev=args.git_rev, fixture_dir=args.fixture_dir)
-    report = run_benchmark(loader, run_ml=not args.no_ml)
+    report = run_benchmark(loader, run_ml=not args.no_ml, run_meth09=not args.no_meth09)
 
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n")

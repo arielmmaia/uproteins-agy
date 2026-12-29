@@ -288,7 +288,7 @@ class AltCodons(object):
         return f"{transcript_name}:{int(orf_end)}"
 
     def _ensure_protein_seq(self, alt: ORF) -> str:
-        if alt.proteinSequence is not None:
+        if alt.proteinSequence is not None and not pd.isna(alt.proteinSequence) and str(alt.proteinSequence).strip():
             return str(alt.proteinSequence)
         if alt.seq:
             seq_str = str(alt.seq)
@@ -432,19 +432,19 @@ class AltCodons(object):
 
         for identifier, collection in self.alternatives.items():
             for alt in collection:
-                sequence = self.__check_subset(alt).upper()
+                sequence = self.__check_subset(alt)
                 transcript = self.__check_transcript(alt)
                 if alt.strand == 'forward':
                     cand_start = int(alt.start) - 3
                     while cand_start >= 1:
-                        codon = sequence[cand_start - 1: cand_start + 2]
+                        codon = sequence[cand_start - 1: cand_start + 2].upper()
                         if len(codon) < 3 or codon in stops:
                             break
                         orf_len_nt = int(alt.end) - cand_start + 1
                         if orf_len_nt > self.maxsize:
                             break
                         if codon in starts:
-                            ext_dna = sequence[cand_start - 1: int(alt.end)]
+                            ext_dna = sequence[cand_start - 1: int(alt.end)].upper()
                             ext_aa = Translator(ext_dna).translate()
                             if ext_aa not in self.proteome_seqs:
                                 self.__add_extended(
@@ -460,7 +460,7 @@ class AltCodons(object):
                                 )
                         cand_start -= 3
                 else:
-                    contig_seq = self._resolve_genome_seq(alt).upper()
+                    contig_seq = self._resolve_genome_seq(alt)
                     seq_len = len(contig_seq)
                     cand_start = int(alt.start) + 3
                     while cand_start <= seq_len:

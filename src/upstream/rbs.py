@@ -18,19 +18,30 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
-import sys
-import os
+from __future__ import annotations
+
 import subprocess
+import sys
 
 from Bio import SeqIO
-import pandas as pd
 
-from ..sequtils.orflib import ORF, ORFCollection
 from ..sequtils.locus import StringTieGFF
+from ..sequtils.orflib import ORFCollection
 from ..sequtils.transcriptomics import TranscriptExtractor
 
+RBS_THRESHOLD = -3.4535
+STRONG_RBS_THRESHOLD = -8.4
+LEADERLESS_MAX_5UTR_NT = 5
 
-class SDInspection(object):
+FIG2E_LABEL_MAP = {
+    "SD absent": "Absent",
+    "Present. Low to moderate binding.": "Present. Low to moderate binding.",
+    "Present. Strong binding.": "Present. Strong binding.",
+    "Leaderless": "Leaderless",
+}
+
+
+class SDInspection:
     def __init__(self, args, filetype, folder, alternatives, subset="Genome", transcriptome_gff=None, transcripts=None,
                  testing=False):
         """
@@ -38,7 +49,7 @@ class SDInspection(object):
         :param args: uProteInS arguments
         :param filetype: either genome or transcriptome. Lowercase.
         :param alternatives: the dictionary containing alternative START codons for a given STOP codon, after extending
-        it with AltORF method extend_orfs(), preferably.
+        it with AltCodons.extend_orfs(), preferably.
         """
         self.subset = subset
         self.tORFs = {}
@@ -63,34 +74,28 @@ class SDInspection(object):
         if chrom is not None and str(chrom) in self.genome_seqs:
             return self.genome_seqs[str(chrom)]
         name = str(getattr(orf, "name", "") or "")
-        for contig_id, seq in self.genome_seqs.items():
-            if f"_{contig_id}_" in name or name.startswith(f"gORF_{contig_id}_") or name.startswith(f"ORF_{contig_id}_"):
-                return seq
+        for contig_id in sorted(self.genome_seqs.keys(), key=len, reverse=True):
+            if f"_{contig_id}_" in name or name.startswith((f"gORF_{contig_id}_", f"ORF_{contig_id}_")):
+                return self.genome_seqs[contig_id]
         return self.genome
 
     def __get_transcripts(self, transcriptome_gff, assembly):
-        """
-
-        :param transcriptome_gff: GFF containing the StringTie assembly
-        :param transcripts: fasta file containing the transcripts
-        :return:
-        """
+        """Load StringTie transcript coordinates & sequences preserving full isoform IDs."""
         if transcriptome_gff is not None and assembly is not None:
             self.subset = "Transcriptome"
             gff = StringTieGFF(gff=transcriptome_gff)
             torfs = gff.get_dict()
             sequences = TranscriptExtractor(assembly=assembly)
             transcripts = sequences.get_transcripts()
-            for i in torfs:
-                orf = torfs[i]
-                if 'gene' in orf.name:
-                    name = orf.name[5:]
-                elif 'rna' in orf.name:
-                    name = orf.name[4:]
+            for gene_key, orf in torfs.items():
+                if orf.name in transcripts:
+                    orf.transcript = transcripts[orf.name]
+                elif orf.name.startswith("gene-") and orf.name[5:] in transcripts:
+                    orf.transcript = transcripts[orf.name[5:]]
+                elif orf.name.startswith("rna-") and orf.name[4:] in transcripts:
+                    orf.transcript = transcripts[orf.name[4:]]
                 else:
-                    splat = orf.name.split(".")
-                    name = '.'.join(splat[:2])
-                orf.transcript = transcripts[name]
+                    orf.transcript = transcripts.get(gene_key, "")
                 self.tORFs[orf.name] = orf
         return self
 
@@ -98,157 +103,111 @@ class SDInspection(object):
     def __get_sequences(fasta) -> dict[str, str]:
         """Load all FASTA records keyed by record.id without truncating to the first record (BUG-15)."""
         records = SeqIO.parse(fasta, 'fasta')
-        return {str(record.id): str(record.seq) for record in records}
-
-    def __extract_upstream_old(self):
-        """
-        Extracts the 21 nucleotides upstream from the START codon of each ORF present in self.results.
-        :return:
-        """
-        upstream_seqs = []
-        for coords, entry in zip(self.coordinates, self.entries):
-            splat_coords = coords.split("-")
-            if 'forward' in entry:
-                start = int(splat_coords[0])
-                upstream = self.genome[start-22: start]  # index starts at 0. Need the 21 nucleotides upstream
-                upstream_seqs.append(upstream)
-            elif 'reverse' in entry:
-                start = int(splat_coords[1])
-                upstream = self.__complement(self.genome[start: start+22][::-1])
-                upstream_seqs.append(upstream)
-        return upstream_seqs
+        return {str(record.id): str(record.seq).upper() for record in records}
 
     def __extract_upstream(self):
-        """
-        Extracts the 21 nucleotides upstream from the START codon of each ORF present in a ORFCollection().
-        :return: Dictionary with ORFCollections containing the alternative START codons for a given STOP.
+        """Extract exact 21-nt [-21, -1] upstream windows on both strands (BUG-12B).
+
+        - Forward (Genome or Transcriptome): ``seq[max(0, start - 22) : max(0, start - 1)]``
+          (strictly excludes start codon base +1; retains short 5' UTRs < 22 nt).
+        - Reverse (Genome): ``revcomp(contig_seq[start : start + 21])`` (exact 21 nt).
+        - Preserves canonical incoming locus keys without collapsing to bare ``alt.end``.
         """
         upstream_seqs = {}
-        for stop in self.alternatives:
-            for alt in self.alternatives[stop]:
-                contig_seq = self._resolve_genome_seq(alt)
-                if alt.strand == 'forward':
-                    if self.subset == "Genome":
-                        upstream = contig_seq[alt.start-22: alt.start]
+        for stop_key, collection in self.alternatives.items():
+            new_col = ORFCollection()
+            for alt in collection:
+                start_pos = int(alt.start)
+                if alt.strand == 'reverse':
+                    contig_seq = self._resolve_genome_seq(alt)
+                    raw_up = contig_seq[start_pos: start_pos + 21]
+                    alt.upstream = self.__complement(raw_up[::-1])
+                else:
+                    if str(self.subset).lower() == "transcriptome":
+                        tx_seq = getattr(alt, "transcript", None)
+                        if not tx_seq:
+                            tx_name = getattr(alt, "transcriptName", None)
+                            if tx_name and tx_name in self.tORFs:
+                                tx_seq = self.tORFs[tx_name].transcript
+                        src_seq = str(tx_seq or "")
                     else:
-                        if alt.start-22 > 0:
-                            upstream = alt.transcript[alt.start-22: alt.start]
-                        else:
-                            upstream = ''
-                    alt.upstream = upstream
-                elif alt.strand == 'reverse':
-                    upstream = self.__complement(contig_seq[alt.start: alt.start+22][::-1])
-                    alt.upstream = upstream
-                if self.subset == 'Genome':
-                    if str(alt.end) not in upstream_seqs:
-                        upstream_seqs[str(alt.end)] = ORFCollection()
-                        upstream_seqs[str(alt.end)].add_orf(alt)
-                    elif str(alt.end) in upstream_seqs:
-                        # print(upstream_seqs[alt.end])
-                        upstream_seqs[str(alt.end)].add_orf(alt)
-                elif self.subset == "Transcriptome":
-                    identifier = f'{alt.transcriptName}_{alt.end}'
-                    if identifier not in upstream_seqs:
-                        upstream_seqs[identifier] = ORFCollection()
-                        upstream_seqs[identifier].add_orf(alt)
-                    elif identifier in upstream_seqs:
-                        upstream_seqs[identifier].add_orf(alt)
-                # else:
-                #     if str(alt.end) in upstream_seqs:
-                #         upstream_seqs[str(alt.end)].add_orf(alt)
-                #     else:
-                #         upstream_seqs[str(alt.end)] = ORFCollection()
-                #         upstream_seqs[str(alt.end)].add_orf(alt)
-        # for stop in upstream_seqs:
-            # for orf in upstream_seqs[stop]:
-            #     print('upstream', orf.name, orf.strand, orf.end)
-            # print([('upstream', orf.name, orf.start, orf.end) for orf in upstream_seqs[stop]])
-
+                        src_seq = self._resolve_genome_seq(alt)
+                    start_0 = max(0, start_pos - 1)
+                    win_start = max(0, start_0 - 21)
+                    alt.upstream = src_seq[win_start:start_0].upper()
+                new_col.add_orf(alt)
+            if collection.priority is not None:
+                new_col.set_priority(collection.priority)
+            upstream_seqs[stop_key] = new_col
         return upstream_seqs
-
-    def __define_identifier(self, orf_end, transcript_name=None):
-        if self.subset == "Genome":
-            identifier = orf_end
-        else:
-            identifier = f'{transcript_name}_{orf_end}'
-        return identifier
 
     @staticmethod
     def __complement(seq):
-        """
-        :param seq: sequence to generate the reverse complement for
-        :return: complementary sequence
-        """
-        nucs = {"A": "T", "T": "A", "G": "C", "C": "G"}
-        compl = ""
-        for nuc in seq:
-            compl += nucs[nuc]
-        return compl
+        """Return complement of DNA sequence (uppercase & IUPAC-N safe)."""
+        nucs = {"A": "T", "T": "A", "G": "C", "C": "G", "N": "N"}
+        return "".join(nucs.get(nuc, "N") for nuc in str(seq).upper())
+
+    def _run_free_align(self, upstream_seq: str, rrna_tail: str) -> float:
+        out = subprocess.check_output([self.freeAlignPath, "-e", upstream_seq, rrna_tail])
+        return float(out.strip())
 
     def get_free_energy(self):
+        """Evaluate minimum binding free energy across all 16S rRNA tails and classify RBS (BUG-12A)."""
         alts = {}
-        for stop in self.alternatives:
-            # print(stop)
-            # print(self.alternatives[stop])
+        is_transcriptome = str(self.subset).lower() == "transcriptome"
+        tails = list(self.rRNA_tails.values()) if self.rRNA_tails else ([self.rRNA] if self.rRNA else [])
 
-            for alt in self.alternatives[stop]:
-                # if alt.name != "Discard":
-                # print(alt)
-                # print(alt.upstream)
-                if alt.upstream != '':
-
-                    cmd = f'{self.freeAlignPath} -e {alt.upstream} {self.rRNA}'
-                    energy = subprocess.check_output(cmd, shell=True).strip().rstrip()
-                    # print(energy)
-                    alt.freeEnergy = float(energy)
-                    sd_seq = self.__check_rbs(energy)
-                    alt.shineDalgarno = sd_seq
-                    # else:
-                    #     alt.freeEnergy = 0
-                    #     alt.shineDalgarno = "Absent"
+        for stop_key, collection in self.alternatives.items():
+            new_col = ORFCollection()
+            for alt in collection:
+                upstream = str(getattr(alt, "upstream", "") or "")
+                up_len = len(upstream)
+                if is_transcriptome and up_len <= LEADERLESS_MAX_5UTR_NT:
+                    alt.freeEnergy = 0.0
+                    alt.shineDalgarno = self.classify_rbs(0.0, upstream_len=up_len, subset=self.subset)
+                elif up_len > 0 and tails:
+                    energies = [self._run_free_align(upstream, tail) for tail in tails]
+                    best_dg = min(energies)
+                    alt.freeEnergy = float(best_dg)
+                    alt.shineDalgarno = self.classify_rbs(best_dg, upstream_len=up_len, subset=self.subset)
                 else:
-                    alt.freeEnergy = 0
-                    alt.shineDalgarno = self.__check_rbs(0)
-                identifier = self.__define_identifier(alt.end, transcript_name=alt.transcriptName)
-                if identifier not in alts:
-                    alts[identifier] = ORFCollection()
-                    alts[identifier].add_orf(alt)
-                else:
-                    alts[identifier].add_orf(alt)
-        # for alt in alts:
-        #     for orf in alts[alt]:
-        #         if orf.name != "Discard":
-        #         print(orf.name, orf.start, orf.end)
-        #             print(orf.freeEnergy, orf.shineDalgarno)
+                    alt.freeEnergy = 0.0
+                    alt.shineDalgarno = self.classify_rbs(0.0, upstream_len=up_len, subset=self.subset)
+                alt.rbsFig2eCategory = self.fig2e_category(alt.shineDalgarno)
+                new_col.add_orf(alt)
+            if collection.priority is not None:
+                new_col.set_priority(collection.priority)
+            alts[stop_key] = new_col
         return alts
 
-    def get_free_energy_old(self):
+    @staticmethod
+    def classify_rbs(rbs, upstream_len: int | None = None, subset: str = "Genome") -> str:
+        """Classify Shine-Dalgarno presence per Scientific Reports (2024) Fig. 2e (BUG-12A).
+
+        - Weak/no SD binding (``DeltaG >= -3.4535``) is classified as ``"SD absent"``
+          (published Fig. 2e category ``"Absent"``), NEVER ``"Leaderless"``.
+        - ``"Leaderless"`` is reserved strictly for Transcriptome ORFs whose 5' UTR is
+          genuinely leaderless (``upstream_len <= 5 nt``).
         """
-        Runs free_align.pl to check which part of the sequence has the minimum free energy when binding to the rRNA,
-        i.e, has the most stable binding. """
-        energies = []
-        sd = []
-        for upstream_seq in self.upstreamSequences:
-            cmd = f'{self.freeAlignPath} -e {upstream_seq} {self.rRNA}'
-            energy = subprocess.check_output(cmd, shell=True).strip().rstrip()
-            energies.append(f'{energy}')
-            sd_seq = self.__check_rbs(energy)
-            sd.append(sd_seq)
-        self.results.insert(5, "Free Energy", energies)
-        self.results.insert(6, "Shine-Dalgarno", sd)
-        return self
+        if str(subset).lower() == "transcriptome" and upstream_len is not None and int(upstream_len) <= LEADERLESS_MAX_5UTR_NT:
+            return "Leaderless"
+        if rbs is None:
+            return "SD absent"
+        dg = float(rbs)
+        if dg <= STRONG_RBS_THRESHOLD:
+            return "Present. Strong binding."
+        if dg < RBS_THRESHOLD:
+            return "Present. Low to moderate binding."
+        return "SD absent"
 
     @staticmethod
-    def __check_rbs(rbs):
-        if float(rbs) >= -3.4535:
-            sd_seq = "Leaderless"
-        elif -8.4 < float(rbs) < -3.4535:
-            sd_seq = "Present. Low to moderate binding."
-        elif float(rbs) <= -8.4:
-            sd_seq = "Present. Strong binding."
-        else:
-            sd_seq = "SD absent"
-        return sd_seq
+    def fig2e_category(label: str) -> str:
+        """Map internal RBS label to Scientific Reports (2024) Fig. 2e publication category."""
+        return FIG2E_LABEL_MAP.get(label, "Absent")
+
+    @staticmethod
+    def __check_rbs(rbs, upstream_len: int | None = None, subset: str = "Genome"):
+        return SDInspection.classify_rbs(rbs, upstream_len=upstream_len, subset=subset)
 
     def save_data(self):
         out = f'{self.folder}/post_perc/{self.filetype}_results_03.txt'
