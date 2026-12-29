@@ -19,6 +19,8 @@
 
 import pandas as pd
 
+from .formatdata import parse_psmid
+
 
 class TSVChunks(object):
     def __init__(self, folder, filetype):
@@ -26,32 +28,37 @@ class TSVChunks(object):
         self.filetype = filetype
         self.percDir = f'{self.folder}/post_perc'
         self.df = pd.read_csv(f'{self.percDir}/{self.filetype}_utps.txt', sep='\t')
-        self.df = self.df[self.df["PSMId"].str.contains("PSMId") == False]
+        if not self.df.empty and "PSMId" in self.df.columns:
+            self.df = self.df[self.df["PSMId"].astype(str).str.contains("PSMId", na=False) == False]
         self.scans = self.__get_scans()
 
     def __get_scans(self):
-        ids = self.df["PSMId"].tolist()
-        scans = []
-        for i in ids:
-            splat = i.split("_")
-            # print(splat)
-            scan = splat[len(splat)-3]
-            scans.append(scan)
+        if self.df.empty or "PSMId" not in self.df.columns:
+            return set()
+        scans = set()
+        for psm in self.df["PSMId"].tolist():
+            _, scan_num = parse_psmid(str(psm))
+            scans.add(scan_num)
         return scans
 
     def __filter_scans(self, df):
-        ndf = df[df["ScanNum"].isin(self.scans)]
-        return ndf
+        scan_num = pd.to_numeric(df["ScanNum"], errors="coerce")
+        return df[scan_num.isin(self.scans)]
 
     def filter_search(self):
-        i = 0
         chunk_size = 10**6
+        frames = []
+        columns = None
         for chunk in pd.read_csv(f'{self.percDir}/{self.filetype}_search.tsv', sep='\t', chunksize=chunk_size):
-            if i == 0:
-                filtered_by_chunk_search = pd.DataFrame(columns=chunk.columns)
-                i += 1
+            if columns is None:
+                columns = chunk.columns
             filtered = self.__filter_scans(chunk)
-            filtered_by_chunk_search = filtered_by_chunk_search.append(filtered)
-        filtered_by_chunk_search.to_csv(f'{self.percDir}/{self.filetype}_chunk_search.tsv', sep='\t', index=False)
+            if not filtered.empty:
+                frames.append(filtered)
+        if frames:
+            out_df = pd.concat(frames, ignore_index=True)
+        else:
+            out_df = pd.DataFrame(columns=columns if columns is not None else [])
+        out_df.to_csv(f'{self.percDir}/{self.filetype}_chunk_search.tsv', sep='\t', index=False)
         return self
 

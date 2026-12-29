@@ -18,7 +18,9 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+import logging
 import os
+import pathlib
 import sys
 
 from Bio import SeqIO
@@ -27,7 +29,9 @@ from Bio.Blast import NCBIXML
 from ..translate import GenomeReader as tr
 
 
-path = sys.path[0]
+logger = logging.getLogger(__name__)
+path = str(pathlib.Path(__file__).resolve().parents[2])
+DEFAULT_CONTAMINANTS_PATH = pathlib.Path(path) / "seqlib" / "contaminants.txt"
 
 
 class Assembly(object):
@@ -134,28 +138,121 @@ class OrfPrediction(object):
 
 
 class Database(object):
-    def __init__(self, ob, p, filetype):
+    def __init__(self, ob, p, filetype, contaminants_path=None):
         self.orf_to_blast = ob
         self.proteome = p
         self.filetype = filetype
         self.blast_dir = f'{path}/dependencies/blast_for_uproteins/bin'
+        self.contaminants_path = (
+            pathlib.Path(contaminants_path) if contaminants_path is not None else DEFAULT_CONTAMINANTS_PATH
+        )
+        self.annotated = 'annotated.fasta'
+        self.skipped_empty_anno = 0
+        self.db_counts = {}
+
+    @staticmethod
+    def _format_tagged_header(record, suffix: str) -> str:
+        """Append suffix to record.id without duplicating the original ID token in description."""
+        old_id = str(record.id)
+        new_id = old_id if old_id.endswith(suffix) else f"{old_id}{suffix}"
+        raw_desc = str(record.description).strip()
+        if raw_desc == old_id:
+            rest = ""
+        elif raw_desc.startswith(old_id) and len(raw_desc) > len(old_id) and raw_desc[len(old_id)].isspace():
+            rest = raw_desc[len(old_id):].strip()
+        else:
+            rest = raw_desc
+        return f"{new_id} {rest}".strip()
 
     def mark_annotated(self):
+        """Tag non-empty reference proteome entries with '_ANNO' cleanly (BUG-16B)."""
+        self.skipped_empty_anno = 0
+        out_lines = []
+        for record in SeqIO.parse(self.proteome, 'fasta'):
+            seq_str = str(record.seq).strip()
+            if not seq_str:
+                self.skipped_empty_anno += 1
+                logger.warning("Skipping empty annotated proteome record %r", record.id)
+                continue
+            header = self._format_tagged_header(record, '_ANNO')
+            out_lines.append(f">{header}\n{seq_str}\n")
         with open('annotated.fasta', 'w') as handle:
-            for record in SeqIO.parse(self.proteome, 'fasta'):
-                record.id += '_ANNO'
-                # Stopping the sequences from being written
-                # >name name extra-info
-                old_desc = record.description
-                if old_desc.split()[0] == record.id:
-                    # Old desc starts with id
-                    record.description = ' '.join(old_desc.split()[1:])
-                SeqIO.write(record, handle, 'fasta')
+            handle.writelines(out_lines)
         self.annotated = 'annotated.fasta'
+        return self
 
-    def unify(self):
-        cmd_cat = f'cat {self.orf_to_blast} {self.annotated} > {self.filetype}_database.fasta'
-        os.system(cmd_cat)
+    def load_forward_contaminants(self, drop_ambiguous: bool = False) -> list[tuple[str, str]]:
+        """Load forward-only contaminants tagged '_CONTAM' without deleting B/X/Z (Contract 2)."""
+        if not self.contaminants_path.is_file():
+            logger.warning("Contaminants library not found at %s; skipping contaminants", self.contaminants_path)
+            return []
+        entries: list[tuple[str, str]] = []
+        for record in SeqIO.parse(str(self.contaminants_path), 'fasta'):
+            if str(record.id).startswith("Reverse_"):
+                continue
+            seq_str = str(record.seq).strip()
+            if not seq_str:
+                continue
+            if drop_ambiguous and any(ch in seq_str.upper() for ch in ("B", "X", "Z")):
+                continue
+            header = self._format_tagged_header(record, '_CONTAM')
+            entries.append((header, seq_str))
+        return entries
+
+    def unify(
+        self,
+        dedup_annotated: bool = False,
+        include_contaminants: bool = True,
+        drop_ambiguous_contaminants: bool = False,
+    ):
+        """Assemble Contract 2 target FASTA: novel ORFs + _ANNO proteome + forward-only _CONTAM.
+
+        When ``dedup_annotated=True`` (METH-03, opt-in provisional default False), predicted novel
+        ORFs whose protein sequence exactly matches an ``_ANNO`` proteome entry are omitted from
+        the target FASTA (while retaining all ``_ANNO`` reference entries themselves).
+        """
+        anno_records = [
+            (str(rec.description).strip(), str(rec.seq).strip())
+            for rec in SeqIO.parse(self.annotated, 'fasta')
+            if str(rec.seq).strip()
+        ]
+        anno_seqs = {seq for _, seq in anno_records}
+
+        novel_records: list[tuple[str, str]] = []
+        dedup_removed = 0
+        for rec in SeqIO.parse(self.orf_to_blast, 'fasta'):
+            seq_str = str(rec.seq).strip()
+            if not seq_str:
+                continue
+            if dedup_annotated and seq_str in anno_seqs:
+                dedup_removed += 1
+                continue
+            novel_records.append((str(rec.description).strip(), seq_str))
+
+        contam_records = (
+            self.load_forward_contaminants(drop_ambiguous=drop_ambiguous_contaminants)
+            if include_contaminants
+            else []
+        )
+
+        out_path = f"{self.filetype}_database.fasta"
+        with open(out_path, 'w') as out:
+            for hdr, seq_str in novel_records:
+                out.write(f">{hdr}\n{seq_str}\n")
+            for hdr, seq_str in anno_records:
+                out.write(f">{hdr}\n{seq_str}\n")
+            for hdr, seq_str in contam_records:
+                out.write(f">{hdr}\n{seq_str}\n")
+
+        self.db_counts = {
+            "novel": len(novel_records),
+            "anno": len(anno_records),
+            "contam": len(contam_records),
+            "total": len(novel_records) + len(anno_records) + len(contam_records),
+            "dedup_novel_removed": dedup_removed,
+            "skipped_empty_anno": self.skipped_empty_anno,
+        }
+        return self
 
     def blast_to_Proteome(self):
         """ Aligns the ORFs to the annotated proteome with Blastp in order to identify annotated entries. """

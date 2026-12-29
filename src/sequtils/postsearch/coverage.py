@@ -119,26 +119,30 @@ class SubsetFilter(object):
         return self
 
     def filter_alternatives(self, output):
-        data = {'SpecFile': [], 'SpecID': [], 'ScanNum': [], 'FragMethod': [], 'Protein': [], 'Genome Coordinates': [],
-                'Precursor': [], 'ORF Sequence': [], 'IsotopeError': [], 'PrecursorError(ppm)': [], 'Charge': [],
-                'Peptide': [], 'DeNovoScore': [], 'MSGFScore': [], 'SpecEValue': [], 'EValue': []}
-        new_df = pd.DataFrame(data)
+        from ...postprocess.specfilt import _extract_protein_id_tokens
+
+        cols = [
+            'SpecFile', 'SpecID', 'ScanNum', 'FragMethod', 'Protein', 'Genome Coordinates',
+            'Precursor', 'ORF Sequence', 'IsotopeError', 'PrecursorError(ppm)', 'Charge',
+            'Peptide', 'DeNovoScore', 'MSGFScore', 'SpecEValue', 'EValue',
+        ]
+        row_tokens = [_extract_protein_id_tokens(p) for p in self.df["Protein"].tolist()]
+        frames = []
         for orf in self.altORFs:
-            df = self.df[self.df["Protein"].str.contains(orf.name)]
-            coords = []
-            names = []
-            seqs = []
-            if df.shape[0] != 0:
-                for i in range(len(df["Protein"].tolist())):
-                    coords.append(f'{orf.start}-{orf.end}')
-                    name = fix_name(orf.name)
-                    names.append(name)
-                    seqs.append(orf.seq)
-                df = df.drop(columns=['Protein', 'ORF Sequence'], axis=1)
-                df.insert(4, 'Protein', names)
-                df.insert(5, 'Genome Coordinates', coords)
-                df.insert(7, "ORF Sequence", seqs)
-                new_df = new_df.append(df)
+            mask = [orf.name in toks for toks in row_tokens]
+            df = self.df.loc[mask].copy()
+            if df.empty:
+                continue
+            n_rows = len(df)
+            coords = [f'{orf.start}-{orf.end}'] * n_rows
+            names = [fix_name(orf.name)] * n_rows
+            seqs = [orf.seq] * n_rows
+            df = df.drop(columns=[c for c in ('Protein', 'ORF Sequence') if c in df.columns])
+            df.insert(min(4, len(df.columns)), 'Protein', names)
+            df.insert(min(5, len(df.columns)), 'Genome Coordinates', coords)
+            df.insert(min(7, len(df.columns)), "ORF Sequence", seqs)
+            frames.append(df)
+        new_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
         new_df.to_csv(f'{output}.txt', sep='\t', index=False)
 
 

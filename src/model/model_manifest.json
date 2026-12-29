@@ -1,0 +1,32 @@
+{
+  "schema_version": "2.0.0",
+  "model_file": "model.pkl",
+  "model_sha256": "7323ff0b34d3c00e0e53d188fddaea5b2d030d5969d4c19340040fc114303a74",
+  "sklearn_version": "0.24.2",
+  "scaling_mode": "legacy_uncalibrated_deprecated",
+  "deprecated": true,
+  "deprecation_warning": "scaling_mode='legacy_uncalibrated_deprecated' (METH-04): Legacy src/model/model.pkl was trained on [0, 1] MinMax-scaled features with scikit-learn 0.24.2 without persisting the training MinMaxScaler bounds. Inference against this artifact uses uncalibrated per-batch scaling and is NOT batch-invariant. Supply a labeled training dataset to retrain a 'pipeline_minmax' or 'unscaled_raw' model with an updated manifest.",
+  "feature_names": [
+    "ExpMass",
+    "CalcMass",
+    "RawScore",
+    "DeNovoScore",
+    "ScoreRatio",
+    "Energy",
+    "lnEValue",
+    "IsotopeError",
+    "lnExplainedIonCurrentRatio",
+    "lnNTermIonCurrentRatio",
+    "lnCTermIonCurrentRatio",
+    "lnMS2IonCurrent",
+    "Mass",
+    "PepLen",
+    "dM",
+    "absdM",
+    "sqMeanErrorTop7"
+  ],
+  "feature_count": 17,
+  "paper_feature_count_note": "The 2022 Bioinformatics paper prose names 19 MS-GF+ features, whereas the shipped model.pkl expects n_features_in_=17 matching the exact 17 columns retained after removing metadata, enzyme flags (enzN/enzC/enzInt), MeanErrorTop7, StdevErrorTop7, and Charge* columns.",
+  "training_dataset_provenance": "Legacy M. tuberculosis H37Rv / M. smegmatis semisupervised MS-GF+ dataset (de Souza et al., Bioinformatics 2022, DOI 10.1093/bioinformatics/btac115, PMID 35188179); training MinMaxScaler bounds were not persisted.",
+  "instrument_domain": "Q-Exactive / Orbitrap HCD tryptic DDA searched with MS-GF+ and Percolator msgf2pin"
+}

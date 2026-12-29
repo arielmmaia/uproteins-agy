@@ -27,7 +27,10 @@ import pytest
 
 from src.postprocess.specfilt import PostPercolator
 from src import cli
-from tests import resources
+try:
+    from tests import resources
+except ImportError:
+    resources = None
 
 
 @pytest.fixture

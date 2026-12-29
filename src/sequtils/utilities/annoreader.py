@@ -17,97 +17,96 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+from __future__ import annotations
+
 import pandas as pd
 
 
-class GFFReader(object):
+def _parse_gff3_attr_id(attr_str: str) -> str:
+    """Parse organism-agnostic identifier from a GFF3/GTF attributes column."""
+    kv: dict[str, str] = {}
+    for item in str(attr_str).split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            k, v = item.split("=", 1)
+            kv[k.strip()] = v.strip()
+        elif " " in item:
+            k, v = item.split(" ", 1)
+            kv[k.strip()] = v.strip().strip('"')
+    for key in ("locus_tag", "Name", "ID", "gene_id", "transcript_id"):
+        if kv.get(key):
+            return kv[key]
+    return str(attr_str).strip()
+
+
+class GFFReader:
+    """Organism- and annotator-agnostic GTF/GFF3 reader (BUG-25)."""
+
+    _GFF_COLS = (
+        "seqname",
+        "source",
+        "feature",
+        "start",
+        "end",
+        "score",
+        "strand",
+        "frame",
+        "attributes",
+    )
+
     def __init__(self, orf_db=None, refseq=None, gff=None):
-        """ transcripts accepts the output GTF file from stringtie. If it is not specified, this method will assume
-        the ORFs were predicted from the genome. 'refseq' accepts a RefSeq GFF file. """
         self.db = orf_db
         self.refseq = refseq
         self.gff = gff
 
     def find_novel(self):
-        """ Look up transcript information in the StringTie GTF output file. Then, it separates them into novel and
-         already-annotated transcripts. Returns two pandas data frames. """
-        if self.gff is not None:
-            # pd.set_option('max_colwidth', 300)
-            df = pd.read_csv(self.gff, sep='\t', header=2)
-
-            df.columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
-            novel = df[df['attributes'].str.contains('ref_gene_id ') == False]
-            novel = novel[novel['source'] == 'StringTie']
-            ref = df[(df['attributes'].str.contains('ref_gene_id')) | (df['source'] == 'RefSeq')]
-            novel_ids, ref_ids = self.__remove_unused_cols(novel, ref)
-            novel.insert(0, "name", novel_ids)
-            ref.insert(0, "name", ref_ids)
-            return novel, ref
-        else:
+        """Separate StringTie GTF transcripts into novel and reference-annotated DataFrames."""
+        if self.gff is None:
             return None
+        df = pd.read_csv(self.gff, sep="\t", comment="#", header=None, names=self._GFF_COLS)
+        attrs = df["attributes"].astype(str)
+        novel = df[(~attrs.str.contains("ref_gene_id", regex=False)) & (df["source"] == "StringTie")].copy()
+        ref = df[attrs.str.contains("ref_gene_id", regex=False) | (df["source"] != "StringTie")].copy()
+        novel_ids, ref_ids = self.__remove_unused_cols(novel, ref)
+        novel.insert(0, "name", novel_ids)
+        ref.insert(0, "name", ref_ids)
+        return novel, ref
 
     def find_annotated(self):
-        """ Look up transcript information in the RefSeq GTF file. Then, it gets the already-annotated transcripts.
-         Returns a pandas data frame. """
-        if self.refseq is not None:
-            pd.set_option('max_columns', None)
-            pd.set_option('max_colwidth', 300)
-            df = pd.read_csv(self.refseq, sep='\t', header=2)
-
-            df.columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
-            ids = self.__rename_anno(df)
-            df.insert(0, "name", ids)
-            df = df[(df["source"] == "Protein Homology") & (df["feature"] == "CDS")]
-            return df
+        """Return annotated CDS records from any GFF3/GTF source (RefSeq, Prokka, Bakta, etc.)."""
+        if self.refseq is None:
+            return None
+        df = pd.read_csv(self.refseq, sep="\t", comment="#", header=None, names=self._GFF_COLS)
+        df = df[df["feature"] == "CDS"].copy().reset_index(drop=True)
+        ids = self.__rename_anno(df)
+        df.insert(0, "name", ids)
+        return df
 
     def find_annotated_rna(self):
-        """ Look up transcript information in the RefSeq GTF file. Then, it gets the already-annotated transcripts.
-         Returns a pandas data frame. """
-        if self.refseq is not None:
-            pd.set_option('max_columns', None)
-            pd.set_option('max_colwidth', 300)
-            df = pd.read_csv(self.refseq, sep='\t', header=2)
+        """Return annotated CDS records for transcriptome annotation comparison."""
+        return self.find_annotated()
 
-            df.columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
-            ids = self.__rename_anno(df)
-            df.insert(0, "name", ids)
-            df = df[(df["source"] == "Protein Homology") & (df["feature"] == "CDS")]
-            return df
+    @staticmethod
+    def __rename_anno(df: pd.DataFrame) -> list[str]:
+        return [_parse_gff3_attr_id(a) for a in df["attributes"].tolist()]
 
-    def __rename_anno(self, df):
-        """ Renames annotated GFF file attributes column. """
-        # df = df[(df["source"] == "RefSeq") & (df["feature"] == "gene")]
-        df = df["attributes"].tolist()
-        ids = []
-
-        for i in range(len(df)):
-            print(df[i])
-            gene = df[i].split(";")[1][12:]
-            print(gene)
-            ids.append(gene)
-        return ids
-
-    def __remove_unused_cols(self, novel, ref):
-        """ For StringTie GFF files. """
-        cols = ['start', 'end', 'attributes']
-        novel = novel[cols]
-        novel_at = novel['attributes'].tolist()
-        novel_ids = self.__rename_attributes(novel_at)
-        ref = ref[cols]
-        ref_at = ref['attributes'].tolist()
-        ref_ids = self.__rename_attributes(ref_at)
+    def __remove_unused_cols(self, novel: pd.DataFrame, ref: pd.DataFrame):
+        cols = ["start", "end", "attributes"]
+        novel_ids = self.__rename_attributes(novel[cols]["attributes"].tolist())
+        ref_ids = self.__rename_attributes(ref[cols]["attributes"].tolist())
         return novel_ids, ref_ids
 
-    def __rename_attributes(self, attributes):
-        ids = []
-        for i in range(len(attributes)):
-            name = attributes[i]
-            if 'ref_gene_id' in name:
-                start = name.find('ref_gene_id "')+18
-            else:
-                start = name.find('gene_id "')+9
-            end = name[start:].find(";")-1
-            gene_name = name[start:][:end]
-            print(gene_name)
-            ids.append(gene_name)
+    @staticmethod
+    def __rename_attributes(attributes: list[str]) -> list[str]:
+        ids: list[str] = []
+        for raw in attributes:
+            kv: dict[str, str] = {}
+            for item in str(raw).split(";"):
+                item = item.strip()
+                if " " in item:
+                    k, v = item.split(" ", 1)
+                    kv[k.strip()] = v.strip().strip('"')
+            ids.append(kv.get("ref_gene_id") or kv.get("gene_id") or kv.get("transcript_id") or "")
         return ids

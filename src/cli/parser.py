@@ -102,8 +102,16 @@ _assembly_parser.add_argument(
 )
 _assembly_parser.add_argument(
     "--threads",
-    help="Number of threads for samtools and stringtie to use.",
+    help="Number of threads for hisat2, samtools, and stringtie to use.",
     type=_types.PositiveInt
+)
+_assembly_parser.add_argument(
+    "--allow-splicing",
+    dest="allow_splicing",
+    action="store_true",
+    default=False,
+    help="Allow spliced alignments in HISAT2 (METH-05). By default, "
+    "--no-spliced-alignment is passed for prokaryotic genomes."
 )
 _assembly_parser.add_argument(
     '--memory',
@@ -156,17 +164,16 @@ _database_parser.add_argument(
 )
 _database_parser.add_argument(
     "--starts",
-    help="The start codons that should be used for the six and three "
-    "frame translation. By default, the NCBI bacterial genetic code is "
-    "used. Space separated list.",
+    help="Start codons used for six- and three-frame translation (comma-separated list; "
+    "provisional default: 7 NCBI Table 11 codons TTG,CTG,ATT,ATC,ATA,ATG,GTG).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TTG,CTG,ATT,ATC,ATA,ATG,GTG'
 )
 _database_parser.add_argument(
     "--stops",
-    help="The stop codons that should be used for the six and three frame "
-    "translation. Space separated list.",
+    help="Stop codons used for six- and three-frame translation (comma-separated list; "
+    "default: TAA,TAG,TGA).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TAA,TAG,TGA'
@@ -202,6 +209,38 @@ _database_parser.add_argument(
     "contain the path to a GTF file originated from the same "
     "transcriptome assembly",
     type=_types.FilePath
+)
+_database_parser.add_argument(
+    "--dedup-annotated",
+    dest="dedup_annotated",
+    action="store_true",
+    default=False,
+    help="Opt-in (METH-03, default False): remove predicted novel ORFs whose "
+    "protein sequence exactly matches an annotated proteome (_ANNO) entry "
+    "from the target FASTA while retaining all _ANNO entries."
+)
+_database_parser.add_argument(
+    "--drop-ambiguous-contaminants",
+    dest="drop_ambiguous_contaminants",
+    action="store_true",
+    default=False,
+    help="Opt-in (Contract 2, default False): exclude the 4 forward contaminant "
+    "sequences containing ambiguous residues (B/X/Z) instead of retaining them verbatim."
+)
+_database_parser.add_argument(
+    "--table",
+    dest="table",
+    type=int,
+    default=11,
+    help="NCBI genetic code table ID for translation (METH-07, default 11 = bacterial; "
+    "e.g. 4 for Mycoplasma/Spiroplasma where TGA=Trp)."
+)
+_database_parser.add_argument(
+    "--circular",
+    dest="circular",
+    action="store_true",
+    default=False,
+    help="Treat genome contigs as circular chromosomes and emit origin-spanning ORFs (METH-07)."
 )
 
 # =======
@@ -340,6 +379,27 @@ _ms_parser.add_argument(
     help="Maximum number of dynamic (variable) modifications per peptide; "
     "Default: 3"
 )
+_ms_parser.add_argument(
+    "--java-mem",
+    dest="java_mem",
+    default="48G",
+    help="Java heap memory passed to MS-GF+ (-Xmx<value>, CLN-03B). Default: 48G."
+)
+_ms_parser.add_argument(
+    "--msgf-jar",
+    dest="msgf_jar",
+    type=_types.FilePath,
+    default=None,
+    help="Optional path to MSGFPlus.jar overriding dependencies/MSGF/MSGFPlus.jar (CLN-03B)."
+)
+_ms_parser.add_argument(
+    "--decoy-mode",
+    dest="decoy_mode",
+    choices=("reverse", "tryptic-pseudo-reverse"),
+    default="reverse",
+    help="Decoy sequence generation mode (METH-06). Provisional default: 'reverse' "
+    "(C-terminal-preserving reversal); use 'tryptic-pseudo-reverse' for K/R-preserving reversal."
+)
 
 # ===========
 # POSTMS MODE
@@ -378,40 +438,47 @@ _postms_parser.add_argument(
 )
 _postms_parser.add_argument(
     "--genbank",
-    help="Path to the genbank file. If this is abscent, search for ORFs "
-    "inside ncRNAs is not going to be performed.",
+    help="[DEPRECATED / UNUSED] Legacy GenBank path option; currently ignored by postms "
+    "(emits a runtime warning if supplied).",
     type=_types.FilePath
 )
 _postms_parser.add_argument(
     "--gff",
-    help="Path to a GFF file",
+    help="Optional path to a reference GFF3 file.",
     type=_types.FilePath
 )
-# TODO: Check appropiate type
+_postms_parser.add_argument(
+    "--enzyme",
+    dest="enzyme",
+    default=None,
+    help="Percolator --protein-enzyme name or MS-GF+ enzyme ID (BUG-19B). When omitted, "
+    "automatically recovered from run_manifest.json ms stage or defaults to 'trypsinp'."
+)
 _postms_parser.add_argument(
     "--pep",
-    help="Posterior Error Probability (PEP) cutoff for percolator output.",
-    default=1
+    help="Posterior Error Probability (PEP) cutoff applied to Percolator PSM and peptide "
+    "tables (default: 1.0, i.e. disabled). Note: the 2024 Scientific Reports Tier 1-4 "
+    "stratification (HC + q/PEP + 3-replicate rule) is downstream analysis.",
+    type=float,
+    default=1.0
 )
 _postms_parser.add_argument(
     "--qvalue",
-    help="Q-Value cutoff for percolator output",
+    help="Q-value FDR cutoff for Percolator PSM and peptide tables (default: 0.01).",
     type=float,
     default=0.01
 )
 _postms_parser.add_argument(
     "--starts",
-    help="The start codons that should be used for the six and three "
-    "frame translation. By default, the NCBI bacterial genetic code is "
-    "used. Space separated list.",
+    help="Start codons used for upstream extension (comma-separated list; "
+    "provisional default: 7 NCBI Table 11 codons TTG,CTG,ATT,ATC,ATA,ATG,GTG).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TTG,CTG,ATT,ATC,ATA,ATG,GTG'
-    )
+)
 _postms_parser.add_argument(
     "--stops",
-    help="The stop codons that should be used for the six and three frame "
-    "translation. Space separated list.",
+    help="Stop codons used for upstream extension (comma-separated list; default: TAA,TAG,TGA).",
     action=_types.CommaListAction,
     type=_types.Codon,
     default='TAA,TAG,TGA'
@@ -426,6 +493,64 @@ _postms_parser.add_argument(
     help="Maximum ORF size (in nucleotides)",
     type=int,
     default=300
+)
+_postms_parser.add_argument(
+    "--fdr-mode",
+    dest="fdr_mode",
+    choices=("global", "subgroup"),
+    default="global",
+    help="FDR estimation mode (METH-01). Provisional default: 'global' "
+    "(backward compatibility; paired subgroup FDR diagnostics are still recorded "
+    "in run_manifest.json). Use 'subgroup' to filter by paired novel-class q-values."
+)
+_postms_parser.add_argument(
+    "--search-input",
+    dest="search_input",
+    choices=("separate", "concatenated"),
+    default="separate",
+    help="Percolator --search-input mode (METH-01). Default: 'separate'."
+)
+_postms_parser.add_argument(
+    "--fdr-group",
+    dest="fdr_group",
+    type=_types.FilePath,
+    default=None,
+    help="Optional TSV/CSV manifest mapping MS run files to FDR groups "
+    "stratified by experimental settings (METH-11)."
+)
+_postms_parser.add_argument(
+    "--legacy-columns",
+    dest="legacy_columns",
+    action="store_true",
+    default=False,
+    help="Emit legacy result column names ('ORF name', 'Protein sequence', "
+    "'Genome Coordinates') alongside canonical v2 columns (Contract 1)."
+)
+_postms_parser.add_argument(
+    "--protein-fdr",
+    dest="protein_fdr",
+    type=float,
+    default=None,
+    help="Optional protein-level q-value cutoff from Percolator _protein_results.txt (BUG-03B). "
+    "When omitted (default None), _protein_results.txt is still read to annotate protein_qvalue "
+    "and single_peptide_only without silently discarding single-peptide smORFs."
+)
+_postms_parser.add_argument(
+    "--start-priority",
+    dest="start_priority",
+    choices=("published_atg_len_only", "proposed_atg_rbs_len", "rbs_overrides_atg"),
+    default="published_atg_len_only",
+    help="Start-codon ranking policy applied within Step A admissible candidates (METH-09). "
+    "Provisional default: 'published_atg_len_only' (ATG > length > valid RBS)."
+)
+_postms_parser.add_argument(
+    "--dual-start-policy",
+    dest="dual_start_policy",
+    choices=("prefer_full_cds_flag", "prefer_highest_evidence", "emit_both_proteoforms"),
+    default="prefer_full_cds_flag",
+    help="Conflict-resolution policy when both upstream standard peptides and downstream "
+    "near-cognate initiator-M peptides support a locus (METH-09). "
+    "Provisional default: 'prefer_full_cds_flag'."
 )
 
 # =============
@@ -444,6 +569,22 @@ _validate_parser.add_argument(
     action=_types.YesOrNoBooleanAction,
     help="Whether transcriptome database was generated or not. If the "
     "transcriptome database was not generated, ignore this."
+)
+_validate_parser.add_argument(
+    "--model-manifest",
+    dest="model_manifest",
+    type=_types.FilePath,
+    default=None,
+    help="Optional path to a custom Contract 4 model_manifest.json overriding the bundled "
+    "src.model package manifest (BUG-04C, METH-04)."
+)
+_validate_parser.add_argument(
+    "--legacy-columns",
+    dest="legacy_columns",
+    action="store_true",
+    default=False,
+    help="Emit legacy result column names ('ORF name', 'Protein sequence', "
+    "'Genome Coordinates') alongside canonical v2 columns (Contract 1)."
 )
 
 # ============
@@ -527,6 +668,7 @@ def get_parsers() -> tuple[
         'ms': _ms_parser,
         'postms': _postms_parser,
         'validate': _validate_parser,
+        'testing': _testing_parser,
         'metrics': _metrics_parser,
     }
 

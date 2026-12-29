@@ -18,22 +18,49 @@
 
 
 import os
+import pathlib
+import subprocess
 import sys
 
 
 class TSVConverter(object):
     def __init__(self, folder):
-        self.path = sys.path[0]
+        self.path = str(pathlib.Path(__file__).resolve().parents[2])
         self.folder = folder
 
+    @staticmethod
+    def is_target_mzid(filename: str) -> bool:
+        """Return True iff filename is a target MS-GF+ .mzid file (never a decoy .mzid or .tsv)."""
+        low = filename.lower()
+        if not low.endswith(".mzid"):
+            return False
+        if low.endswith("_decoy.mzid") or low.startswith("decoy_"):
+            return False
+        return True
+
     def convert_files(self):
-        if not os.path.exists(f'{self.folder}/tsv_msgf'):
-            cmd_dir = f'mkdir {self.folder}/tsv_msgf'
-            os.system(cmd_dir)
-        files = os.listdir(f'{self.folder}')
+        out_dir = os.path.join(self.folder, "tsv_msgf")
+        os.makedirs(out_dir, exist_ok=True)
+        files = sorted(os.listdir(self.folder))
+        jar_path = os.path.join(self.path, "dependencies", "MSGF", "MSGFPlus.jar")
         for file in files:
-            if '.mzid' in file:
-                cmd = f'java -cp {self.path}/dependencies/MSGF/MSGFPlus.jar edu.ucsd.msjava.ui.MzIDToTsv -i ' \
-                      f'{self.folder}/{file} -o {self.folder}/tsv_msgf/{file}.tsv -showQValue 1'
-                os.system(cmd)
+            if not self.is_target_mzid(file):
+                continue
+            in_path = os.path.join(self.folder, file)
+            out_path = os.path.join(out_dir, f"{file}.tsv")
+            subprocess.run(
+                [
+                    "java",
+                    "-cp",
+                    jar_path,
+                    "edu.ucsd.msjava.ui.MzIDToTsv",
+                    "-i",
+                    in_path,
+                    "-o",
+                    out_path,
+                    "-showQValue",
+                    "1",
+                ],
+                check=True,
+            )
         return self

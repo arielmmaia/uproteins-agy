@@ -77,7 +77,12 @@ class AllSub(object):
     def remove_irrelevant(self):
         """ Removes from the pin files any peptide that matches an annotated protein, leaving only those relevant
         to the hypothesis of the pipeline. """
-        self.pinFile = self.pinFile[self.pinFile["Proteins"].str.contains('ANNO') == False]
+        from .specfilt import _is_anno_or_contam_token, _protein_tokens
+
+        mask = ~self.pinFile["Proteins"].astype(str).apply(
+            lambda p: any(_is_anno_or_contam_token(tok) for tok in _protein_tokens(p))
+        )
+        self.pinFile = self.pinFile.loc[mask].copy()
         os.system(f'mv {self.folder}/Percolator/{self.folder}_pin.txt {self.folder}/Percolator/{self.folder}_all_pin.txt')
 
     def modify_decoy(self):

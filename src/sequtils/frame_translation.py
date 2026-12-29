@@ -17,199 +17,320 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
-import sys
+from __future__ import annotations
 
-from Bio import SeqIO
 import regex as re
+from Bio import SeqIO
 
-from .conversion.translate import Translator
-from .conversion import StrandConverter
-from .orflib import ORF, ORFCollection
 from .__helpers import FormatError
+from .conversion import StrandConverter
+from .conversion.translate import Translator, get_codon_table
+from .orflib import ORF, ORFCollection
 
 
-class FrameTranslator(object):
-    def __init__(self, sequence, form, frames, minsize=0, maxsize=0):
+class FrameTranslator:
+    """Three- or six-frame ORF translator with IUPAC support, NCBI genetic codes, and circular wrap."""
+
+    def __init__(
+        self,
+        sequence,
+        form: str = "fasta",
+        frames: int = 6,
+        minsize: int = 0,
+        maxsize: int = 0,
+        starts: list[str] | tuple[str, ...] | None = None,
+        stops: list[str] | tuple[str, ...] | None = None,
+        table: int = 11,
+        circular: bool = False,
+    ):
         self.sequence = sequence
         self.form = form
+        self.format = form
         self.frames = frames
-        self.minSize = minsize
-        self.maxsize = maxsize
-        self.orfs = []
+        self.minSize = int(minsize)
+        self.maxsize = int(maxsize)
+        self.table = int(table)
+        self.circular = bool(circular)
+        self.default_starts = [str(c).upper() for c in starts] if starts is not None else ["ATG"]
+        if stops is not None:
+            self.default_stops = [str(c).upper() for c in stops]
+        else:
+            _, tbl_stops = get_codon_table(self.table)
+            self.default_stops = sorted(tbl_stops)
+        self.orfs: list[ORF] | dict[str, list[ORF]] = []
+        self._orf_counter = 0
+        self.seqsToTranslate: list[str] = []
+        self.entries: list[str] = []
+        if sequence is not None:
+            loaded = self.read_genome()
+            if isinstance(loaded, tuple):
+                self.seqsToTranslate, self.entries = loaded
+            else:
+                self.seqsToTranslate = [str(s).upper() for s in loaded]
+                self.entries = [f"seq_{i + 1}" for i in range(len(self.seqsToTranslate))]
 
     def read_genome(self):
-        if self.format == 'fasta':
-            records = SeqIO.parse(self.sequence, 'fasta')
-            entries = []
-            seqs = []
-            for record in records:
+        if self.format == "fasta":
+            entries: list[str] = []
+            seqs: list[str] = []
+            for record in SeqIO.parse(self.sequence, "fasta"):
                 entries.append(record.id)
-                seqs.append(record.seq)
+                seqs.append(str(record.seq).upper())
             return seqs, entries
-        elif self.format == 'list':
-            return self.sequence
-        else:
-            raise FormatError
+        if self.format == "list":
+            return [str(s).upper() for s in self.sequence]
+        raise FormatError
 
-    def parse_frames(self, starts=['ATG'], stops=['TGA', 'TAA', 'TAG'], seqtype='both', **kwargs):
-        """ Specify a list of start and stop codons. By default, only 'ATG' is included as a start. TGA, TAA and TAG
-         are the default stop codons.'seqtype' accepts 'aa', 'cds', or 'both'. It changes which type of sequence the
-         function adds to the 'ORF' object. To save memory, you may exclude one of them. """
-        sequences = self.seqsToTranslate
-        # defines pattern for regex
-        start_pattern = self.__get_pattern(starts, codon_type="start")
-        stop_pattern = self.__get_pattern(stops, codon_type="stop")
+    def six_frame_translation(self, seqtype: str = "both", entry: str = "full") -> dict[str, list[ORF]]:
+        """Run 6-frame translation and return a dict mapping contig/entry -> list of ORFs."""
+        self.frames = 6
+        collection = self.parse_frames(
+            starts=self.default_starts,
+            stops=self.default_stops,
+            seqtype=seqtype,
+            entry=entry,
+            table=self.table,
+            circular=self.circular,
+        )
+        grouped: dict[str, list[ORF]] = {e: [] for e in self.entries}
+        for orf in collection:
+            key = str(orf.chromosome or "seq_1")
+            grouped.setdefault(key, []).append(orf)
+        self.orfs = grouped
+        return grouped
+
+    def parse_frames(
+        self,
+        starts: list[str] | tuple[str, ...] | None = None,
+        stops: list[str] | tuple[str, ...] | None = None,
+        seqtype: str = "both",
+        **kwargs,
+    ):
+        """Translate ORFs across 3 or 6 frames using selectable genetic code and optional circular wrap."""
+        active_table = int(kwargs.get("table", self.table))
+        active_circular = bool(kwargs.get("circular", self.circular))
+        active_starts = [str(c).upper() for c in (starts if starts is not None else self.default_starts)]
+        if stops is not None:
+            active_stops = [str(c).upper() for c in stops]
+        else:
+            _, tbl_stops = get_codon_table(active_table)
+            active_stops = sorted(tbl_stops)
+
+        # Validate table upfront
+        _, table_stops = get_codon_table(active_table)
+        # Filter stops to those actually acting as stop codons in the selected genetic code when caller
+        # passed standard stops against a reassigned code (e.g. Table 4 where TGA is Trp, not stop).
+        effective_stops = [c for c in active_stops if c in table_stops] or sorted(table_stops)
+
+        sequences = [str(s).upper() for s in self.seqsToTranslate]
+        start_pattern = self.__get_pattern(active_starts, codon_type="start")
+        stop_pattern = self.__get_pattern(effective_stops, codon_type="stop")
 
         if kwargs.get("entry") == "full" and self.form == "fasta":
-            entries = self.entries
+            entries = list(self.entries)
         else:
-            entries = ["" for i in range(len(sequences))]
+            entries = ["" for _ in range(len(sequences))]
 
+        self.orfs = []
+        self._orf_counter = 0
 
-        # retrieves a list of instances of the ORF class
-        forward_orfs = self.__get_cds(sequences, 'forward', start_pattern, stop_pattern, seqtype, entries)
-        # adds the orfs to the self.orfs attribute
+        forward_orfs = self.__get_cds(
+            sequences,
+            "forward",
+            start_pattern,
+            stop_pattern,
+            seqtype,
+            entries,
+            table=active_table,
+            circular=active_circular and self.frames == 6,
+        )
         self.__add_orfs(forward_orfs)
 
-        # does the same for the complementar strand
         if self.frames == 6:
-            # generates a complement to the sequence and reverses it
             reverse_sequences = StrandConverter(sequences)
             rev = reverse_sequences.complement().reverse()
-
-            reverse_orfs = self.__get_cds(rev, 'reverse', start_pattern, stop_pattern, seqtype, entries)
+            reverse_orfs = self.__get_cds(
+                rev,
+                "reverse",
+                start_pattern,
+                stop_pattern,
+                seqtype,
+                entries,
+                table=active_table,
+                circular=active_circular,
+            )
             self.__add_orfs(reverse_orfs)
-        # returns a instance of the iterator class 'ORFCollection'
+
         return ORFCollection().add_orfs(self.orfs)
 
     def __add_orfs(self, orf_list):
-        """ Appends all ORFs in a list to the 'orfs' attribute of this class' instance. """
-        for orf in orf_list:
-            self.orfs.append(orf)
+        self.orfs.extend(orf_list)
         return self
 
     @staticmethod
     def __get_pattern(codons, codon_type=None):
-        """ codon_type is either 'start' or 'stop'. 'codons' must refer to a list of start or stop codons."""
-        pattern = ""
-        for i in range(len(codons)):
-            if i != 0:
-                if codon_type == "stop":
-                    pattern += f"|(?={codons[i]})"
-                elif codon_type == "start":
-                    pattern += f"|({codons[i]})"
-            else:
-                if codon_type == "stop":
-                    pattern += f"(?={codons[i]})"
-                elif codon_type == "start":
-                    pattern += f"({codons[i]})"
-        return pattern
+        """Build regex alternation for start or stop codons."""
+        parts: list[str] = []
+        for codon in codons:
+            if codon_type == "stop":
+                parts.append(f"(?={codon})")
+            elif codon_type == "start":
+                parts.append(f"({codon})")
+        return "|".join(parts)
 
-    def __get_cds(self, sequences, strand, start_pattern, stop_pattern, seqtype, entries):
-        """ Returns all possible CDS for the three frames of a nucleotide sequence. """
-        orfs = []
-        orf_number = 0
-        for seq in range(len(sequences)):
-            aa = re.finditer('(%s)(...)+?(%s)' % (start_pattern, stop_pattern), "%s" % sequences[seq], overlapped=True)
-            for a in aa:
-                orf = a.group()
-                start = a.start()
-                end = a.end()
+    def __get_cds(
+        self,
+        sequences,
+        strand,
+        start_pattern,
+        stop_pattern,
+        seqtype,
+        entries,
+        table: int = 11,
+        circular: bool = False,
+    ):
+        """Return all valid CDS ORFs across the three reading frames of each sequence.
+
+        Coordinate convention (1-based closed CDS excluding stop codon):
+        - Non-wrapping forward: ``1 <= start_1b < end_1b <= L``
+        - Non-wrapping reverse: ``1 <= end_1b < start_1b <= L`` (``start_1b > end_1b``)
+        - Circular origin-spanning (on doubled circle ``[1..2L]``):
+          * Forward: ``1 <= start_1b <= L < end_1b <= 2L`` (``start_1b < end_1b``,
+            ``end_1b - start_1b + 1 == len(orf_dna)``).
+          * Reverse: ``1 <= end_1b <= L < start_1b <= 2L`` (``start_1b > end_1b``,
+            ``start_1b - end_1b + 1 == len(orf_dna)``), where ``start_1b = 2L - raw_start``
+            (5'-most base on copy 2) and ``end_1b = 2L - raw_end + 1`` (3'-most base on copy 1).
+          In both strands, every coordinate wraps onto ``[1..L]`` via ``((c - 1) % L) + 1`` and
+          ``(seq + seq)[min(start_1b, end_1b) - 1 : max(start_1b, end_1b)]`` (reverse-complemented
+          for reverse strand) recovers the exact ``orf_dna`` sequence.
+        """
+        orfs: list[ORF] = []
+        pattern = re.compile(f"({start_pattern})(...)+?({stop_pattern})")
+        for idx, seq_str in enumerate(sequences):
+            seq_len = len(seq_str)
+            scan_seq = seq_str
+            if circular and seq_len > 0:
+                wrap_len = min(seq_len, max(self.maxsize + 3, 3))
+                scan_seq = seq_str + seq_str[:wrap_len]
+
+            for match in pattern.finditer(scan_seq, overlapped=True):
+                raw_start = match.start()
+                raw_end = match.end()
+                if raw_start >= seq_len:
+                    continue
+                if not circular and raw_end > seq_len:
+                    continue
+                orf_dna = match.group()
+                if circular and len(orf_dna) > seq_len:
+                    continue
+                if not self.__within_limits(orf_dna) or "*" in orf_dna:
+                    continue
                 if strand == "reverse":
-                    start = len(sequences[seq]) - start - 1
-                    end = len(sequences[seq]) - end + 1
-                if self.__within_limits(orf) and "*" not in orf:
-                    orf_number += 1
-                    # orf_i = self.__check_seqtype(seqtype=seqtype, start=start+1, end=end, orf_number=orf_number,
-                    #                              strand=strand, cds=orf, chromosome=seq+1)
-                    orf_i = self.__check_seqtype(seqtype=seqtype, start=start+1, end=end, orf_number=f'{entries[seq]}_{orf_number}',
-                                                 strand=strand, cds=orf, chromosome=seq+1)
-                    if orf_i is not None:
-                        orfs.append(orf_i)
+                    if raw_end <= seq_len:
+                        start_1b = seq_len - raw_start
+                        end_1b = seq_len - raw_end + 1
+                    else:
+                        # Doubled-circle 1-based reverse convention: start_1b > L >= end_1b >= 1
+                        start_1b = 2 * seq_len - raw_start
+                        end_1b = 2 * seq_len - raw_end + 1
+                else:
+                    start_1b = raw_start + 1
+                    end_1b = raw_end
 
+                self._orf_counter += 1
+                orf_number = self._orf_counter
+                orf_i = self.__check_seqtype(
+                    seqtype=seqtype,
+                    start=start_1b,
+                    end=end_1b,
+                    orf_number=f"{entries[idx]}_{orf_number}",
+                    strand=strand,
+                    cds=orf_dna,
+                    chromosome=entries[idx] or (idx + 1),
+                    table=table,
+                )
+                if orf_i is not None:
+                    orf_i.start_codon = orf_dna[:3].upper()
+                    orfs.append(orf_i)
         return orfs
 
     def __check_seqtype(self, seqtype, **kwargs):
-        """ Check which type of sequence should be added to the 'ORF' object. """
         start = kwargs.get("start")
         end = kwargs.get("end")
         orf_number = kwargs.get("orf_number")
         strand = kwargs.get("strand")
-        cds = None
         orf = kwargs.get("cds")
+        table = int(kwargs.get("table", self.table))
+        cds = None
         protein = None
         chromosome = None
         transcript = None
         origin = None
         if self.frames == 6:
-            na_type = 'chromosome'
-            chromosome = kwargs.get('chromosome')
+            chromosome = kwargs.get("chromosome")
             origin = "Genome"
         elif self.frames == 3:
-            na_type = 'transcript'
             strand = ""
-            transcript = kwargs.get('chromosome')
+            transcript = kwargs.get("chromosome")
             origin = "Transcriptome"
-        if seqtype == "cds" or seqtype == "both":
-            cds = kwargs.get("cds")
-        if seqtype == "aa" or seqtype == "both":
-            aa = Translator(orf)
-            protein = aa.translate()
-        if "*" not in protein:
-            orf_i = ORF(name=f'ORF_{orf_number}', start=start, end=end, cds=cds, seq=protein,
-                        strand=strand, chromosome=chromosome, transcript=transcript, origin=origin)
-            return orf_i
+        if seqtype in ("cds", "both"):
+            cds = orf
+        if seqtype in ("aa", "both"):
+            protein = Translator(orf, table=table).translate()
+        if protein is None or "*" not in protein:
+            return ORF(
+                name=f"ORF_{orf_number}",
+                start=start,
+                end=end,
+                cds=cds,
+                seq=protein,
+                strand=strand,
+                chromosome=chromosome,
+                transcript=transcript,
+                origin=origin,
+            )
+        return None
 
-    def __adapt_coordinates(self, start, end, strand):
-        """ Fixes start and end region of the ORF in the sequence, related to its current strand. """
-        if strand == "forward":
-            return start, end
-        elif strand == "reverse":
-            pass
-
-
-    def __within_limits(self, orf):
-        """ Checks if the predicted ORF is within the size constraints specified by 'minsize' and 'maxsize'. """
-        if self.minSize <= len(orf) <= self.maxsize:
-            return True
-        else:
-            return False
+    def __within_limits(self, orf: str) -> bool:
+        return self.minSize <= len(orf) <= self.maxsize
 
 
 class GenomeTranslator(FrameTranslator):
-    def __init__(self, sequence=None, form='fasta', minsize=30, maxsize=300):
-        """ Sequence must be either a list or the path to a fasta file. The format must be specified by 'form', which is
-        set to 'fasta' by default. If it is a list, each element must be a chromosome and thus contain all its
-        nucleotide sequences. minsize and maxsize refer to the ORF length in nucleotides, and are set to 30 and 300
-         by default, respectively, in order to detect only small ORFs. """
-        self.frames = 6
-        self.format = form
-        self.sequence = sequence
-        super().__init__(self.sequence, form, self.frames, minsize=minsize, maxsize=maxsize)
-        self.seqsToTranslate, self.entries = self.read_genome()
+    def __init__(
+        self,
+        sequence=None,
+        form: str = "fasta",
+        minsize: int = 30,
+        maxsize: int = 300,
+        table: int = 11,
+        circular: bool = False,
+    ):
+        super().__init__(
+            sequence=sequence,
+            form=form,
+            frames=6,
+            minsize=minsize,
+            maxsize=maxsize,
+            table=table,
+            circular=circular,
+        )
 
 
 class TranscriptomeTranslator(FrameTranslator):
-    def __init__(self, sequence=None, form='fasta', minsize=30, maxsize=300):
-        """ Sequence must be either a list or the path to a fasta file. The format must be specified by 'form', which is
-        set to 'fasta' by default. If it is a list, each element must be a chromosome and thus contain all its
-        nucleotide sequences. minsize and maxsize refer to the ORF length in nucleotides, and are set to 30 and 300
-         by default, respectively, in order to detect only small ORFs. """
-        self.frames = 3
-        self.format = form
-        self.sequence = sequence
-        super().__init__(self.sequence, form, self.frames, minsize=minsize, maxsize=maxsize)
-        self.seqsToTranslate, self.entries = self.read_genome()
-
-
-
-# seq = ["ATGTGCTGATGCATGATGCTATAAGGCCAT", 'ATGTTTTAGTTT']
-#
-# rna = TranscriptomeTranslator(sequence='mtb_genome.fasta', form='fasta', minsize=30, maxsize=300)
-# orfs = rna.parse_frames(starts=['ATG', 'TGT'], stops=['TGA', 'TAA', 'TAG'], seqtype='aa')
-# #
-# # dna = GenomeTranslator(sequence='mtb_genome.fasta', form='fasta', minsize=30, maxsize=300)
-# # d_orfs = dna.parse_frames(starts=['ATG', 'TGT'], stops=['TGA', 'TAA', 'TAG'], seqtype='aa')
-#
-# for orf in orfs:
-#     print(orf.name, orf.seq, orf.origin, orf.transcript)
+    def __init__(
+        self,
+        sequence=None,
+        form: str = "fasta",
+        minsize: int = 30,
+        maxsize: int = 300,
+        table: int = 11,
+    ):
+        super().__init__(
+            sequence=sequence,
+            form=form,
+            frames=3,
+            minsize=minsize,
+            maxsize=maxsize,
+            table=table,
+            circular=False,
+        )

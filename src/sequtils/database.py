@@ -66,8 +66,10 @@ class FastaDatabase(object):
 
 
 class SQLDatabase(object):
+    SCHEMA_VERSION = "2.0.0"
+
     def __init__(self, name):
-        self.name = f'{name}.db'
+        self.name = name if str(name).endswith(".db") else f'{name}.db'
         self.__create_database()
 
     def __connect(self):
@@ -77,43 +79,69 @@ class SQLDatabase(object):
     def __create_database(self):
         conn = self.__connect()
         try:
-            conn.execute('''CREATE TABLE ORFOME(ID INT PRIMARY KEY     NOT NULL,
-                                                NAME    TEXT    NOT NULL,
-                                                SEQ     TEXT    NOT NULL,
-                                                LENGTH  INT     NOT NULL,
-                                                START   INT     NOT NULL,
-                                                END     INT     NOT NULL,
-                                                STRAND  TEXT    NOT NULL);''')
-        except:
-            pass
-
+            with conn:
+                conn.execute(
+                    '''CREATE TABLE IF NOT EXISTS metadata(
+                        KEY   TEXT PRIMARY KEY NOT NULL,
+                        VALUE TEXT NOT NULL
+                    );'''
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO metadata(KEY, VALUE) VALUES ('schema_version', ?);",
+                    (self.SCHEMA_VERSION,),
+                )
+                conn.execute(
+                    '''CREATE TABLE IF NOT EXISTS ORFOME(
+                        ID     INT  PRIMARY KEY NOT NULL,
+                        NAME   TEXT NOT NULL,
+                        SEQ    TEXT NOT NULL,
+                        LENGTH INT  NOT NULL,
+                        START  INT  NOT NULL,
+                        END    INT  NOT NULL,
+                        STRAND TEXT NOT NULL
+                    );'''
+                )
+        finally:
+            conn.close()
         return self
 
     def add_orfs(self, orfs):
-        """ This method is only to be called within DatabaseGenerator class. """
+        """Replace ORFOME table atomically on every run so stale ORFs never leak (BUG-16C)."""
+        conn = self.__connect()
         try:
-            conn = self.__connect()
-            cursor = conn.cursor()
-            i = 1
-            for orf in orfs:
-                insert_query = f"""INSERT INTO ORFOME(ID, NAME, SEQ, LENGTH, START, END, STRAND)
-                VALUES({i}, '{orf.name}', '{orf.seq}', {orf.__len__()}, {orf.start}, {orf.end}, '{orf.strand}')"""
-                i += 1
-                cursor.execute(insert_query)
-            conn.commit()
-            cursor.close()
-        except sqlite3.Error as error:
-            print("Failed to insert entries into db. Error: ", error)
+            with conn:
+                conn.execute("DROP TABLE IF EXISTS ORFOME;")
+                conn.execute(
+                    '''CREATE TABLE ORFOME(
+                        ID     INT  PRIMARY KEY NOT NULL,
+                        NAME   TEXT NOT NULL,
+                        SEQ    TEXT NOT NULL,
+                        LENGTH INT  NOT NULL,
+                        START  INT  NOT NULL,
+                        END    INT  NOT NULL,
+                        STRAND TEXT NOT NULL
+                    );'''
+                )
+                rows = [
+                    (i, str(orf.name), str(orf.seq), len(orf), int(orf.start), int(orf.end), str(orf.strand))
+                    for i, orf in enumerate(orfs, start=1)
+                ]
+                conn.executemany(
+                    "INSERT INTO ORFOME(ID, NAME, SEQ, LENGTH, START, END, STRAND) VALUES (?, ?, ?, ?, ?, ?, ?);",
+                    rows,
+                )
         finally:
-            if conn:
-                conn.close()
+            conn.close()
 
     def retrieve(self):
         conn = self.__connect()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM ORFOME")
-        rows = cursor.fetchall()
-        return rows
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM ORFOME ORDER BY ID;")
+            rows = cursor.fetchall()
+            return rows
+        finally:
+            conn.close()
 
 # seq = "ATGAGATGCGGC"
 # tr = translate(seq)

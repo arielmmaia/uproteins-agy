@@ -17,48 +17,60 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
-import pandas as pd
-import os
+from __future__ import annotations
+
+import pathlib
 
 
-class ProteinFixer(object):
-    def __init__(self, pin_folder):
-        self.folder = pin_folder
-        self.files = [f'{pin_folder}/{file}' for file in os.listdir(self.folder)]
+class ProteinFixer:
+    """Normalize Percolator PIN/pep_results files with tab-split trailing protein columns."""
 
-        # self.done = [f'{pin_folder}/fixed{file}' for file in os.listdir(f'{self.folder}/fixed')]
+    def __init__(self, pin_folder: str | pathlib.Path):
+        self.folder = pathlib.Path(pin_folder)
+        self.files = sorted(
+            str(p)
+            for p in self.folder.iterdir()
+            if p.is_file()
+        )
+        self.written_files: list[str] = []
 
-    def fix_files(self, outdir):
-        for file in self.files:
-            filename = file.split("/")
+    def fix_files(self, outdir: str | pathlib.Path) -> list[str]:
+        out_dir = pathlib.Path(outdir) / "for_predicting"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.written_files = []
 
-            # if 'pin' in file and f'{outdir}/fixed_{filename[len(filename)-1]}' not in self.done:
-            if 'pin' in file or 'pep_results' in file:
+        for file_str in self.files:
+            src_path = pathlib.Path(file_str)
+            name = src_path.name
+            if name.startswith(("fixed_", "filtered_")):
+                continue
+            if "pin" not in name and "pep_results" not in name:
+                continue
 
-                print(file)
-                with open(file, 'r') as unfixed, open(f'{outdir}/for_predicting/fixed_{filename[len(filename)-1]}', 'w') as out:
-                    lines = unfixed.readlines()
-                    i = 0
-                    new_lines = []
-                    for line in lines:
-                        if 'Default' not in line:
+            dest_path = out_dir / f"fixed_{name}"
+            with src_path.open("r", encoding="utf-8", errors="replace") as unfixed:
+                lines = unfixed.readlines()
 
-                            cols = line.split("\t")
-                            if i == 0:
-                                proteins_col = len(cols) - 1
-                            i += 1
-                            if len(cols) > proteins_col + 1:
-                                new_proteins = ','.join(cols[proteins_col:])
-                            else:
-                                new_proteins = ','.join(cols[proteins_col:])
-                            new_line = '\t'.join(cols[:proteins_col])+'\t'
-                            new_line += new_proteins
-                            new_lines.append(new_line)
-                            # new_lines.append(new_proteins)
-                    out.writelines(new_lines)
+            new_lines: list[str] = []
+            proteins_col: int | None = None
+            for raw_line in lines:
+                if raw_line.startswith("DefaultDirection\t") or raw_line.strip() == "DefaultDirection":
+                    continue
+                stripped = raw_line.rstrip("\r\n")
+                if not stripped:
+                    continue
+                cols = stripped.split("\t")
+                if proteins_col is None:
+                    proteins_col = len(cols) - 1
+                if len(cols) > proteins_col + 1:
+                    merged_proteins = ",".join(cols[proteins_col:])
+                    fixed_line = "\t".join(cols[:proteins_col]) + "\t" + merged_proteins + "\n"
+                else:
+                    fixed_line = stripped + "\n"
+                new_lines.append(fixed_line)
 
+            with dest_path.open("w", encoding="utf-8") as out:
+                out.writelines(new_lines)
+            self.written_files.append(str(dest_path))
 
-if __name__ == '__main__':
-    folder = 'uproteins_results_1608/tofix'
-    data = ProteinFixer(pin_folder=folder)
-    data.fix_files(outdir='uproteins_results_1608')
+        return self.written_files

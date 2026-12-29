@@ -19,49 +19,97 @@
 
 import pandas as pd
 from Bio import SeqIO
-import matplotlib.pyplot as plt
-from matplotlib_venn import venn2
+
+
+def _is_non_novel_protein_token(token: str) -> bool:
+    """Return True iff a protein token represents an annotated, contaminant, or decoy entry."""
+    low = token.lower()
+    return (
+        "_anno" in low
+        or "_contam" in low
+        or low.startswith("decoy_")
+        or low.startswith("contaminant_")
+        or low.startswith("reverse_contaminant_")
+    )
+
+
+def _strip_msgf_flank(protein_token: str) -> str:
+    """Strip optional MS-GF+ '(pre=X,post=Y)' annotation safely even if absent."""
+    tok = str(protein_token).strip()
+    pos = tok.rfind("(pre")
+    if pos != -1:
+        return tok[:pos].strip()
+    if "(" in tok:
+        return tok.split("(", 1)[0].strip()
+    return tok
 
 
 class SequenceFinder(object):
+    """Map novel PSM rows to single exact protein sequences from the target FASTA (BUG-21C)."""
+
     def __init__(self, df, fasta_db):
         self.df = pd.read_csv(df, sep="\t")
-        self.df = self.df[self.df["Protein"].str.contains("contaminant", regex=False) == False]
-        self.df = self.df[self.df["Protein"].str.contains("lcl|", regex=False) == False]
-        self.df = self.df[self.df["Protein"].str.contains("decoy", regex=False) == False]
-        self.df = self.df[self.df["Protein"].str.contains("sp|", regex=False) == False]
-        self.proteins = self.df["Protein"].tolist()
         self.fasta = fasta_db
         self.proteinDict = self.__get_db_proteins()
+        if not self.df.empty and "Protein" in self.df.columns:
+            keep_mask = []
+            for raw_prot in self.df["Protein"].astype(str).tolist():
+                novel_toks = self._extract_novel_tokens(raw_prot)
+                keep_mask.append(len(novel_toks) > 0)
+            self.df = self.df.loc[keep_mask].copy()
+        self.proteins = self.df["Protein"].tolist() if "Protein" in self.df.columns else []
 
-    def __get_db_proteins(self):
-        protein_dict = {}
-        records = SeqIO.parse(self.fasta, 'fasta')
-        for record in records:
-            if record.description not in protein_dict:
-                protein_dict[record.description.split(" ")[0]] = record.seq
+    @staticmethod
+    def _extract_novel_tokens(raw_protein_field: str) -> list[str]:
+        tokens: list[str] = []
+        for part in str(raw_protein_field).replace(",", ";").split(";"):
+            clean = _strip_msgf_flank(part)
+            if not clean or _is_non_novel_protein_token(clean):
+                continue
+            if clean not in tokens:
+                tokens.append(clean)
+        return tokens
+
+    def __get_db_proteins(self) -> dict[str, str]:
+        protein_dict: dict[str, str] = {}
+        for record in SeqIO.parse(self.fasta, 'fasta'):
+            key = str(record.id).strip()
+            if key not in protein_dict:
+                protein_dict[key] = str(record.seq)
         return protein_dict
 
     def df_proteins(self):
-        protein_list = []
-        for i in self.proteins:
-            protein_set = i.split(";")
-            seq_set = ""
-            for protein in protein_set:
-                if 'decoy' not in protein:
-                    # print(protein)
-                    # if ')' not in protein:
-                    pos = protein.rfind("(pre")
-                    fixed = protein[:pos]
-                    # fixed = protein
-                    seq = self.proteinDict[fixed]
-                    # print(seq)
-                    if len(seq_set) > 0:
-                        seq_set += f",{seq}"
-                    else:
-                        seq_set += seq
-            protein_list.append(seq_set)
-        self.df.insert(5, "ORF Sequence", protein_list)
+        """Attach one exact ORF Sequence per novel protein (exploding multi-ORF PSMs instead of comma-joining)."""
+        if self.df.empty:
+            out_df = self.df.copy()
+            if "ORF Sequence" not in out_df.columns:
+                out_df.insert(min(5, len(out_df.columns)), "ORF Sequence", [])
+            self.df = out_df
+            return self
+
+        expanded_rows = []
+        for _, row in self.df.iterrows():
+            novel_toks = self._extract_novel_tokens(row["Protein"])
+            for tok in novel_toks:
+                seq = self.proteinDict.get(tok)
+                if seq is None:
+                    continue
+                new_row = row.to_dict()
+                new_row["Protein"] = tok
+                new_row["ORF Sequence"] = seq
+                expanded_rows.append(new_row)
+
+        if expanded_rows:
+            out_df = pd.DataFrame(expanded_rows)
+            cols = [c for c in out_df.columns if c != "ORF Sequence"]
+            insert_idx = min(5, len(cols))
+            cols.insert(insert_idx, "ORF Sequence")
+            self.df = out_df[cols].reset_index(drop=True)
+        else:
+            cols = list(self.df.columns)
+            if "ORF Sequence" not in cols:
+                cols.insert(min(5, len(cols)), "ORF Sequence")
+            self.df = pd.DataFrame(columns=cols)
         return self
 
     def save(self, output):
@@ -113,6 +161,9 @@ class Subsets(object):
         return self
 
     def create_venn(self):
+        import matplotlib.pyplot as plt
+        from matplotlib_venn import venn2
+
         venn2(subsets=(len(self.tORFs), len(self.gORFs), len(self.bORFs)), set_labels=('tORFs', 'gORFs'))
         plt.title('ORF subsets')
         plt.show()
@@ -132,6 +183,9 @@ class Subsets(object):
                 torfs.append(orf)
             elif orf in self.bORFs:
                 borfs.append(orf)
+        import matplotlib.pyplot as plt
+        from matplotlib_venn import venn2
+
         venn2(subsets=(len(torfs), len(gorfs), len(borfs)), set_labels=('tORFs', 'gORFs'))
         plt.title('ORF subsets after manual inspection')
         plt.show()
@@ -216,6 +270,9 @@ class PeptideSubsets(object):
         return self
 
     def venn(self):
+        import matplotlib.pyplot as plt
+        from matplotlib_venn import venn2
+
         venn2(subsets=(len(self.tPeptides), len(self.gPeptides), len(self.gPeptides)), set_labels=('tPeptides', 'gPeptides'))
         plt.show()
 

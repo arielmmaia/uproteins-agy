@@ -66,6 +66,12 @@ def validate_assembly(
             'not allowed with arguments --reads1 and --reads2'
         )
 
+    if reads1_present and reads2_present and len(args.reads1) != len(args.reads2):
+        parser.error(
+            f'--reads1 ({len(args.reads1)} files) and --reads2 ({len(args.reads2)} files) '
+            'must contain the same number of files'
+        )
+
 
 def validate_database(
     args: argparse.Namespace,
