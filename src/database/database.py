@@ -60,10 +60,23 @@ class Database(object):
         self.genome = args.genome
 
     def translate(self):
+        table = int(getattr(self.args, "table", 11))
+        circular = bool(getattr(self.args, "circular", False))
         if self.args.transcriptome:
-            rna = TranscriptomeTranslator(sequence="HISAT/transcripts.fasta", form='fasta',
-                                                 minsize=int(self.args.minsize), maxsize=int(self.args.maxsize))
-            rna_orfs = rna.parse_frames(starts=self.args.starts, stops=self.args.stops, seqtype='aa', entry='full')
+            rna = TranscriptomeTranslator(
+                sequence="HISAT/transcripts.fasta",
+                form="fasta",
+                minsize=int(self.args.minsize),
+                maxsize=int(self.args.maxsize),
+                table=table,
+            )
+            rna_orfs = rna.parse_frames(
+                starts=self.args.starts,
+                stops=self.args.stops,
+                seqtype="aa",
+                entry="full",
+                table=table,
+            )
 
             db = DatabaseGenerator(name="transcriptome", db_type="sql")
             db.add_orfs(rna_orfs)
@@ -71,10 +84,22 @@ class Database(object):
             ORFCatalog("transcriptome_orf_catalog.sqlite").write_records(
                 _orfs_to_records(rna_orfs, "transcriptome", "t"), source_db="transcriptome"
             )
-        dna = GenomeTranslator(sequence=self.args.genome, form='fasta', minsize=int(self.args.minsize),
-                                      maxsize=int(self.args.maxsize))
-        dna_orfs = dna.parse_frames(starts=self.args.starts, stops=self.args.stops,
-                                    seqtype='aa', entry='full')
+        dna = GenomeTranslator(
+            sequence=self.args.genome,
+            form="fasta",
+            minsize=int(self.args.minsize),
+            maxsize=int(self.args.maxsize),
+            table=table,
+            circular=circular,
+        )
+        dna_orfs = dna.parse_frames(
+            starts=self.args.starts,
+            stops=self.args.stops,
+            seqtype="aa",
+            entry="full",
+            table=table,
+            circular=circular,
+        )
         genome_db = DatabaseGenerator(name="genome", db_type="sql")
         genome_db.add_orfs(dna_orfs)
         genome_db.to_fasta(filename="genome_ORFs.fasta", identifier='g')

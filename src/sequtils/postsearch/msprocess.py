@@ -382,9 +382,19 @@ class TranscriptomeMiner(object):
                         orf_list.append(orf)
             return ORFCollection().add_orfs(orf_list)
         else:
+            anno_names = (
+                set(self.annotated["name"].astype(str).tolist())
+                if self.annotated is not None and "name" in self.annotated.columns
+                else set()
+            )
             for record in records:
-                if "MSMEG" in record.id:
-                    df = self.annotated[self.annotated["name"] == record.id]
+                clean_id = record.id.replace("_ANNO", "")
+                if ("_ANNO" in record.id or record.id in anno_names or clean_id in anno_names) and self.annotated is not None:
+                    df = self.annotated[
+                        self.annotated["name"].astype(str).isin({record.id, clean_id})
+                    ]
+                    if df.empty:
+                        continue
                     start = df["start"].tolist()[0]
                     end = df["end"].tolist()[0]
                     strand = df["strand"].tolist()[0]
@@ -448,9 +458,19 @@ class GenomeMiner(object):
                         orf_list.append(orf)
             return ORFCollection().add_orfs(orf_list)
         else:
+            anno_names = (
+                set(self.annotated["name"].astype(str).tolist())
+                if self.annotated is not None and "name" in self.annotated.columns
+                else set()
+            )
             for record in records:
-                if "MSMEG" in record.id:
-                    df = self.annotated[self.annotated["name"] == record.id]
+                clean_id = record.id.replace("_ANNO", "")
+                if ("_ANNO" in record.id or record.id in anno_names or clean_id in anno_names) and self.annotated is not None:
+                    df = self.annotated[
+                        self.annotated["name"].astype(str).isin({record.id, clean_id})
+                    ]
+                    if df.empty:
+                        continue
                     start = df["start"].tolist()[0]
                     end = df["end"].tolist()[0]
                     strand = df["strand"].tolist()[0]

@@ -17,47 +17,71 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
-from Bio import SeqIO
+from __future__ import annotations
+
+from Bio.Data import CodonTable
+
+IUPAC_COMPLEMENT_MAP: dict[str, str] = {
+    "A": "T",
+    "T": "A",
+    "U": "A",
+    "G": "C",
+    "C": "G",
+    "R": "Y",
+    "Y": "R",
+    "S": "S",
+    "W": "W",
+    "K": "M",
+    "M": "K",
+    "B": "V",
+    "V": "B",
+    "D": "H",
+    "H": "D",
+    "N": "N",
+    "-": "-",
+}
+_COMPLEMENT_TRANS = str.maketrans(IUPAC_COMPLEMENT_MAP)
 
 
-class Translator(object):
-    def __init__(self, genome):
-        self.genome = genome
+def iupac_complement(seq: str) -> str:
+    """Return the IUPAC-aware DNA complement (case-insensitive; unknown symbols map to 'N')."""
+    upper = str(seq).upper()
+    if set(upper).issubset(IUPAC_COMPLEMENT_MAP):
+        return upper.translate(_COMPLEMENT_TRANS)
+    return "".join(IUPAC_COMPLEMENT_MAP.get(ch, "N") for ch in upper)
 
-    def translate(self):
-        table = {
-            'ATA': 'I', 'ATC': 'I', 'ATT': 'I', 'ATG': 'M',
-            'ACA': 'T', 'ACC': 'T', 'ACG': 'T', 'ACT': 'T',
-            'AAC': 'N', 'AAT': 'N', 'AAA': 'K', 'AAG': 'K',
-            'AGC': 'S', 'AGT': 'S', 'AGA': 'R', 'AGG': 'R',
-            'CTA': 'L', 'CTC': 'L', 'CTG': 'L', 'CTT': 'L',
-            'CCA': 'P', 'CCC': 'P', 'CCG': 'P', 'CCT': 'P',
-            'CAC': 'H', 'CAT': 'H', 'CAA': 'Q', 'CAG': 'Q',
-            'CGA': 'R', 'CGC': 'R', 'CGG': 'R', 'CGT': 'R',
-            'GTA': 'V', 'GTC': 'V', 'GTG': 'V', 'GTT': 'V',
-            'GCA': 'A', 'GCC': 'A', 'GCG': 'A', 'GCT': 'A',
-            'GAC': 'D', 'GAT': 'D', 'GAA': 'E', 'GAG': 'E',
-            'GGA': 'G', 'GGC': 'G', 'GGG': 'G', 'GGT': 'G',
-            'TCA': 'S', 'TCC': 'S', 'TCG': 'S', 'TCT': 'S',
-            'TTC': 'F', 'TTT': 'F', 'TTA': 'L', 'TTG': 'L',
-            'TAC': 'Y', 'TAT': 'Y', 'TAA': '*', 'TAG': '*',
-            'TGC': 'C', 'TGT': 'C', 'TGA': '*', 'TGG': 'W',
-        }
-        protein = ""
-        for i in range(0, len(self.genome), 3):
-            codon = self.genome[i:i + 3]
-            if len(codon) == 3:
-                if i == 0:
-                    protein += "M"
-                else:
-                    protein += table[codon]
-        return protein
 
-    def complement(self):
-        nuc_table = {
-            'A': 'T',  'T': 'A', 'G': 'C', 'C': 'G'
-        }
-        nuc_seq = ""
-        for i in self.genome:
-            nuc_seq += nuc_table[i]
-        return nuc_seq
+def get_codon_table(table: int = 11) -> tuple[dict[str, str], frozenset[str]]:
+    """Return ``(forward_table, stop_codons)`` for an NCBI genetic code table ID (default 11)."""
+    try:
+        ncbi = CodonTable.unambiguous_dna_by_id[int(table)]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported NCBI genetic code table ID: {table}") from exc
+    return dict(ncbi.forward_table), frozenset(ncbi.stop_codons)
+
+
+class Translator:
+    """IUPAC-safe, case-insensitive DNA translator supporting selectable NCBI genetic codes."""
+
+    def __init__(self, genome: str, table: int = 11):
+        self.genome = str(genome)
+        self.table = int(table)
+
+    def translate(self) -> str:
+        forward_table, stop_codons = get_codon_table(self.table)
+        seq = self.genome.upper().replace("U", "T")
+        chars: list[str] = []
+        for i in range(0, len(seq) - 2, 3):
+            codon = seq[i : i + 3]
+            if i == 0:
+                chars.append("M")
+            elif codon in forward_table:
+                chars.append(forward_table[codon])
+            elif codon in stop_codons:
+                chars.append("*")
+            else:
+                chars.append("X")
+        return "".join(chars)
+
+    def complement(self) -> str:
+        return iupac_complement(self.genome)

@@ -66,11 +66,29 @@ def test_transcript_extractor_keeps_isoforms(synthetic_workspace: SyntheticWorks
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-25 (Phase 4): Hardcoded 'MSMEG' and 'Protein Homology' left in shared library modules")
-def test_organism_agnostic_parsers():
-    """BUG-25: Shared library modules must not hardcode organism-specific 'MSMEG' tags."""
+def test_organism_agnostic_parsers(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path):
+    """BUG-25: Shared library modules must not hardcode organism-specific 'MSMEG' tags
+    or RefSeq 'Protein Homology' source filters."""
     from src.sequtils import measures
     from src.sequtils.postsearch import msprocess
+    from src.sequtils.utilities import annoreader
 
     assert "MSMEG" not in inspect.getsource(measures)
     assert "MSMEG" not in inspect.getsource(msprocess)
+    assert "Protein Homology" not in inspect.getsource(annoreader)
+
+    # GFFReader.find_annotated must work on RefSeq/Prokka/Bakta CDS entries alike
+    anno_df = annoreader.GFFReader(refseq=str(synthetic_workspace.refseq_gff)).find_annotated()
+    assert len(anno_df) == 1
+    assert anno_df["name"].iloc[0] == "Rv0002"
+
+    # StillCounting must filter _ANNO/_CONTAM organism-agnostically
+    psm = tmp_path / "psm.tsv"
+    psm.write_text(
+        "q-value\tposterior_error_prob\tproteinIds\n"
+        "0.001\t0.001\tgORF_1\n"
+        "0.001\t0.001\tP12345_ANNO\n"
+        "0.001\t0.001\tcontaminant_KERATIN_CONTAM\n"
+    )
+    sc = measures.StillCounting(str(psm), str(psm))
+    assert sc.genomeProteins == ["gORF_1"]

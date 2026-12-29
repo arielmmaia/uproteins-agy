@@ -143,9 +143,10 @@ class SDInspection:
 
     @staticmethod
     def __complement(seq):
-        """Return complement of DNA sequence (uppercase & IUPAC-N safe)."""
-        nucs = {"A": "T", "T": "A", "G": "C", "C": "G", "N": "N"}
-        return "".join(nucs.get(nuc, "N") for nuc in str(seq).upper())
+        """Return complement of DNA sequence (uppercase & full IUPAC safe)."""
+        from ..sequtils.conversion.translate import iupac_complement
+
+        return iupac_complement(seq)
 
     def _run_free_align(self, upstream_seq: str, rrna_tail: str) -> float:
         out = subprocess.check_output([self.freeAlignPath, "-e", upstream_seq, rrna_tail])

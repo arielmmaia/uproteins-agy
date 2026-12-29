@@ -220,6 +220,21 @@ _database_parser.add_argument(
     help="Opt-in (Contract 2, default False): exclude the 4 forward contaminant "
     "sequences containing ambiguous residues (B/X/Z) instead of retaining them verbatim."
 )
+_database_parser.add_argument(
+    "--table",
+    dest="table",
+    type=int,
+    default=11,
+    help="NCBI genetic code table ID for translation (METH-07, default 11 = bacterial; "
+    "e.g. 4 for Mycoplasma/Spiroplasma where TGA=Trp)."
+)
+_database_parser.add_argument(
+    "--circular",
+    dest="circular",
+    action="store_true",
+    default=False,
+    help="Treat genome contigs as circular chromosomes and emit origin-spanning ORFs (METH-07)."
+)
 
 # =======
 # MS MODE

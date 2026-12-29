@@ -108,15 +108,48 @@ def test_sqlite_rerun_clean(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-17 (Phase 4): Translator/StrandConverter crash with KeyError on 'N' and lowercase DNA")
-def test_iupac_and_lowercase_dna(synthetic_workspace: SyntheticWorkspace):
-    """BUG-17: 6-frame translation must handle lowercase DNA and IUPAC 'N' bases without KeyError."""
+def test_iupac_and_lowercase_dna(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path):
+    """BUG-17 + METH-07: 6-frame translation must handle lowercase DNA, IUPAC 'N' bases,
+    seqtype='cds', selectable NCBI genetic codes (Table 4 TGA=Trp), and --circular origin-spanning ORFs."""
+    from src.sequtils.conversion.translate import Translator
+    from src.sequtils.frame_translation import GenomeTranslator
+
     ft = FrameTranslator(
         str(synthetic_workspace.ambiguous_fasta),
         starts=["ATG"], stops=["TAA", "TAG", "TGA"], minsize=9, maxsize=300,
     )
     ft.six_frame_translation()
     assert isinstance(ft.orfs, dict)
+    orfs_found = ft.orfs["contig_ambig"]
+    assert any("X" in str(o.seq) for o in orfs_found), "Expected IUPAC 'NNN' codon to translate to 'X'"
+
+    # seqtype='cds' must not crash when protein is None
+    cds_only = GenomeTranslator(
+        sequence=str(synthetic_workspace.ambiguous_fasta), form="fasta", minsize=9, maxsize=300
+    ).parse_frames(starts=["ATG"], stops=["TAA", "TAG", "TGA"], seqtype="cds")
+    assert len(cds_only) >= 1 and all(o.cds is not None for o in cds_only)
+
+    # METH-07: NCBI Table 4 (Mycoplasma) translates internal TGA as Trp ('W')
+    assert Translator("ATGAAATGAAAATAA", table=4).translate() == "MKWK*"
+    myco_fa = tmp_path / "myco.fa"
+    myco_fa.write_text(">myco1\nATGAAATGAAAATAA\n")
+    myco_orfs = GenomeTranslator(
+        sequence=str(myco_fa), form="fasta", minsize=9, maxsize=300, table=4
+    ).parse_frames(starts=["ATG"], stops=["TAA", "TAG", "TGA"], seqtype="aa")
+    assert any(o.seq == "MKWK" for o in myco_orfs), f"Table 4 failed TGA->W: {[o.seq for o in myco_orfs]}"
+
+    # METH-07: --circular detects origin-spanning ORFs
+    circ_fa = tmp_path / "circ.fa"
+    # Total 45 nt: pos 37..45 is 'ATGAAAAAA' + pos 1..9 is 'CCCGGGTAA' -> origin-spanning 'MKKPG' (15 nt CDS)
+    circ_fa.write_text(">plasmid_circ\nCCCGGGTAA" + "TTT" * 9 + "ATGAAAAAA\n")
+    linear_orfs = GenomeTranslator(
+        sequence=str(circ_fa), form="fasta", minsize=12, maxsize=300, circular=False
+    ).parse_frames(starts=["ATG"], stops=["TAA"], seqtype="aa")
+    circ_orfs = GenomeTranslator(
+        sequence=str(circ_fa), form="fasta", minsize=12, maxsize=300, circular=True
+    ).parse_frames(starts=["ATG"], stops=["TAA"], seqtype="aa")
+    assert not any(o.seq == "MKKPG" for o in linear_orfs)
+    assert any(o.seq == "MKKPG" for o in circ_orfs)
 
 
 @pytest.mark.unit

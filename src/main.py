@@ -127,6 +127,8 @@ def run_workflow(
                 "database_minsize": int(args.minsize),
                 "starts": list(args.starts) if isinstance(args.starts, (list, tuple)) else str(args.starts),
                 "stops": list(args.stops) if isinstance(args.stops, (list, tuple)) else str(args.stops),
+                "genetic_code_table": int(getattr(args, "table", 11)),
+                "circular": bool(getattr(args, "circular", False)),
                 "dedup_annotated": dedup_annotated,
                 "drop_ambiguous_contaminants": drop_ambig_contam,
             },

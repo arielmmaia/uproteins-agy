@@ -17,24 +17,25 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+from __future__ import annotations
 
-class StrandConverter(object):
+from .translate import iupac_complement
+
+
+class StrandConverter:
+    """Generate IUPAC-safe, case-insensitive reverse complements for nucleotide sequences."""
+
     def __init__(self, sequence):
         self.sequence = sequence
-        self.complementary = []
+        self.complementary: list[str] = []
 
     def complement(self):
-        nuc_table = {
-            'A': 'T',  'T': 'A', 'G': 'C', 'C': 'G'
-        }
+        self.complementary = []
         for chromosome in self.sequence:
-            nuc_seq = ""
-            for nuc in chromosome:
-                nuc_seq += nuc_table[nuc]
+            nuc_seq = iupac_complement(str(chromosome))
             if "*" not in nuc_seq:
                 self.complementary.append(nuc_seq)
         return self
 
-    def reverse(self):
-        rev = [i[::-1] for i in self.complementary]
-        return rev
+    def reverse(self) -> list[str]:
+        return [seq[::-1] for seq in self.complementary]

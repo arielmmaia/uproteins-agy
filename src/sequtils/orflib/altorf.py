@@ -498,8 +498,9 @@ class AltCodons(object):
 
     @staticmethod
     def complement(seq):
-        nucs = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G'}
-        return "".join(nucs[nuc] for nuc in seq.upper())
+        from ..conversion.translate import iupac_complement
+
+        return iupac_complement(seq)
 
     def __add_new_alts(self, new_alts):
         """Append deduplicated extended ORFs into their canonical locus collections."""
