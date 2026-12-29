@@ -19,34 +19,50 @@ from tests.fixtures.synthetic import SyntheticWorkspace
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-21A (Phase 2): RefSeqGFF fixed slice [12:] produces bogus 'D:887092' keys instead of gene IDs")
-def test_optional_gff_and_attr_parser(synthetic_workspace: SyntheticWorkspace):
-    """BUG-21A: RefSeqGFF must parse GFF3 key=value attributes properly (never 'D:887092')."""
+def test_optional_gff_and_attr_parser(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path):
+    """BUG-21A: RefSeqGFF must parse GFF3 key=value attributes properly (never 'D:887092'),
+    and both RefSeqGFF(None) and PercolatorConverter(gff=None) must accept optional --gff."""
+    from src.sequtils.utilities.convert_output import PercolatorConverter
+
     d = RefSeqGFF(str(synthetic_workspace.refseq_gff)).get_dict()
     assert "D:887092" not in d, f"RefSeqGFF produced mangled key from fixed [12:] slice: {list(d.keys())}"
-    assert any("Rv0002" in k or "dnaN" in k for k in d)
+    assert "Rv0002" in d and "dnaN" in d and "gene-Rv0002" in d
+    assert d["Rv0002"].start == 2052 and d["Rv0002"].end == 3260
+
+    # Optional --gff=None must not crash RefSeqGFF or PercolatorConverter
+    assert RefSeqGFF(None).get_dict() == {}
+    pout = tmp_path / "psm.txt"
+    pout.write_text(
+        "PSMId\tscore\tq-value\tposterior_error_prob\tpeptide\tproteinIds\n"
+        "s1\t10\t0.001\t0.001\tR.PEPA.K\tgORF_1\tgORF_2\n"
+    )
+    conv = PercolatorConverter(pout=str(pout), handle="psm", gff=None)
+    assert conv.dataFrame["proteinIds"].iloc[0] == "gORF_1,gORF_2"
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-21B1 (Phase 2): StringTieGFF._fix_header rewrites assembled.gtf in place")
 def test_stringtie_gff_nonmutating(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """BUG-21B1: Reading assembled.gtf via StringTieGFF must NEVER mutate the input GTF in place."""
+    """BUG-21B1: Reading assembled.gtf via StringTieGFF must NEVER mutate the input GTF in place,
+    and must preserve full isoform IDs (uproteins.1.1, uproteins.1.2)."""
     monkeypatch.chdir(tmp_path)
     gtf = tmp_path / "assembled.gtf"
     original = synthetic_workspace.assembled_gtf.read_text()
     gtf.write_text(original)
 
-    StringTieGFF(str(gtf)).get_dict()
+    parsed = StringTieGFF(str(gtf)).get_dict()
     assert gtf.read_text() == original, "StringTieGFF mutated assembled.gtf in place!"
     assert not (tmp_path / "gff_unfixed.gff").exists()
+    assert "uproteins.1.1" in parsed and "uproteins.1.2" in parsed
+    assert parsed["gene-Rv2535c"].strand == "-"
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-21B2 (Phase 2): TranscriptExtractor collapses uproteins.1.1 / uproteins.1.2 to uproteins.1")
 def test_transcript_extractor_keeps_isoforms(synthetic_workspace: SyntheticWorkspace):
     """BUG-21B2: TranscriptExtractor must preserve full StringTie isoform IDs (uproteins.1.1 and uproteins.1.2)."""
     tx = TranscriptExtractor(assembly=str(synthetic_workspace.transcripts_fasta)).get_transcripts()
     assert "uproteins.1.1" in tx and "uproteins.1.2" in tx, f"Isoforms collapsed: {list(tx.keys())}"
+    assert tx["uproteins.1.1"] != tx["uproteins.1.2"]
+    assert "gene-Rv2975a" in tx
 
 
 @pytest.mark.unit

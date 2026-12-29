@@ -22,21 +22,24 @@ from Bio import SeqIO
 
 class TranscriptExtractor(object):
     def __init__(self, assembly):
+        self.assembly_path = assembly
         self.assembly = SeqIO.parse(assembly, 'fasta')
 
     def get_transcripts(self):
+        """Return transcript sequences keyed by full isoform ID (never collapsing uproteins.1.1/1.2)."""
         rnas = {}
         for record in self.assembly:
-            gene = str(record.id)
-            # if '0001' in gene:
-            #     print('WORKING', gene)
-            if 'gene' in gene:
-                gene = gene[5:]
-            elif 'uproteins' in gene:
-                splat = gene.split(".")
-                gene = f'{splat[0]}.{splat[1]}'
-            elif 'rna' in gene:
-                gene = gene[4:]
-            if gene not in rnas:
-                rnas[gene] = str(record.seq)
+            full_id = str(record.id).strip()
+            seq_str = str(record.seq)
+            if full_id and full_id not in rnas:
+                rnas[full_id] = seq_str
+            # Preserve legacy unprefixed alias for gene-/rna- without ever truncating isoforms
+            if full_id.startswith("gene-"):
+                alias = full_id[5:]
+                if alias and alias not in rnas:
+                    rnas[alias] = seq_str
+            elif full_id.startswith("rna-"):
+                alias = full_id[4:]
+                if alias and alias not in rnas:
+                    rnas[alias] = seq_str
         return rnas

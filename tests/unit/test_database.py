@@ -120,20 +120,50 @@ def test_iupac_and_lowercase_dna(synthetic_workspace: SyntheticWorkspace):
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-21C (Phase 2): SequenceFinder hardcodes lcl|/sp| instead of _ANNO/_CONTAM and comma-joins sequences")
-def test_sequence_finder_exact():
-    """BUG-21C: SequenceFinder must filter by _ANNO/_CONTAM (not lcl|/sp|) and avoid
-    comma-joining multiple ORF sequences into one string."""
+def test_sequence_finder_exact(tmp_path: pathlib.Path):
+    """BUG-21C: SequenceFinder must filter by _ANNO/_CONTAM/decoy_ (not lcl|/sp|),
+    work without '(pre' annotations, and never comma-join multiple ORF sequences."""
     src_code = inspect.getsource(SequenceFinder)
     assert "lcl|" not in src_code and "sp|" not in src_code
+    assert ".str.contains(" not in src_code
+
+    fa = tmp_path / "db.fasta"
+    fa.write_text(
+        ">gORF_1\nMPEPTIDEK\n"
+        ">gORF_2\nMPEPTIDEKAAA\n"
+        ">P12345_ANNO\nMGGGGGK\n"
+        ">contaminant_TRYP_CONTAM\nMTRYPAAA\n"
+    )
+    linked = tmp_path / "linked.tsv"
+    linked.write_text(
+        "SpecFile\tSpecID\tScanNum\tPeptide\tProtein\n"
+        "r1.mzML\ts1\t1\tMPEPTIDEK\tgORF_1(pre=R,post=G);gORF_2\n"
+        "r1.mzML\ts2\t2\tMGGGGGK\tP12345_ANNO(pre=R,post=G)\n"
+        "r1.mzML\ts3\t3\tMTRYPAAA\tcontaminant_TRYP_CONTAM(pre=R,post=G)\n"
+    )
+    sf = SequenceFinder(str(linked), str(fa)).df_proteins()
+    assert len(sf.df) == 2, f"Expected 2 exploded paralog rows, got {len(sf.df)}"
+    assert list(sf.df["Protein"]) == ["gORF_1", "gORF_2"]
+    assert list(sf.df["ORF Sequence"]) == ["MPEPTIDEK", "MPEPTIDEKAAA"]
+    assert all("," not in seq for seq in sf.df["ORF Sequence"])
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-23 (Phase 2): ORF(end=None) raises TypeError and empty ORFCollection raises IndexError")
-def test_orflib_edge_cases():
+def test_orflib_edge_cases(tmp_path: pathlib.Path):
     """BUG-23: ORF(end=None) must not crash __init__, empty ORFCollection must iterate cleanly,
-    and find_ms_peptides() must ignore missing peptides (find() == -1)."""
+    read_fasta() must work, and find_ms_peptides() must ignore missing peptides (find() == -1)."""
     o = ORF(name="fasta_only", seq="MPEPTIDEK")
     assert o.seq == "MPEPTIDEK"
+    assert o.closestToStart is None
     empty = ORFCollection()
     assert list(empty) == []
+
+    fa = tmp_path / "orfs.fasta"
+    fa.write_text(">o1\nMPEPTIDEK\n")
+    coll = ORFCollection().read_fasta(str(fa))
+    assert len(coll) == 1 and list(coll)[0].seq == "MPEPTIDEK"
+
+    o_coord = ORF(name="g1", seq="MPEPTIDEK", start=100, end=127, strand="forward")
+    o_coord.MSPeptides = ["NOTPRESENT", "TIDE"]
+    # 'TIDE' starts at AA idx 4 -> 100 + 4*3 = 112; missing 'NOTPRESENT' must NOT produce 100 - 3 = 97!
+    assert o_coord.find_ms_peptides() == 112

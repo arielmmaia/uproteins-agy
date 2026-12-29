@@ -47,14 +47,13 @@ class ORF(object):
 
         # after using msprocess
         self.peptides = {}
-        self.closestToStart = self.find_ms_peptides()
+        self.closestToStart = self.find_ms_peptides() if (self.start is not None and self.end is not None) else None
 
     def set_coordinates(self, genome):
         return self
 
     def __len__(self):
-        length = len(self.seq)
-        return length
+        return len(self.seq) if self.seq is not None else 0
 
     def filter_peptides(self):
         for pep in self.MSPeptides:
@@ -62,17 +61,18 @@ class ORF(object):
                 self.MSPeptides.remove(pep)
 
     def find_ms_peptides(self):
-
-        # if len(self.MSPeptides) >= 1:
-        if self.strand == 'reverse':
-            closest_to_start = int(self.end)
-        else:
-            closest_to_start = int(self.end)
+        if self.start is None or self.end is None:
+            self.closestToStart = None
+            return None
+        closest_to_start = int(self.end)
+        seq_str = str(self.seq) if self.seq is not None else ""
         for peptide in self.MSPeptides:
-            seq_start = self.seq.find(peptide) * 3
+            idx = seq_str.find(peptide)
+            if idx == -1:
+                continue
+            seq_start = idx * 3
             if self.strand == 'reverse':
                 genome_start = int(self.start) - seq_start
-
                 if genome_start > closest_to_start:
                     closest_to_start = genome_start
             else:
@@ -80,10 +80,7 @@ class ORF(object):
                 if genome_start <= closest_to_start:
                     closest_to_start = genome_start
         self.closestToStart = closest_to_start
-        # if len(self.MSPeptides) > 1:
-        #     print(self.end, self.start, closest_to_start, self.MSPeptides, self.seq, self.strand)
         return closest_to_start
-
 
 
 class ORFCollection(object):
@@ -97,12 +94,7 @@ class ORFCollection(object):
         self.priority = None
 
     def __iter__(self):
-        i = 0
-        while True:
-            yield self.orfs[i]
-            i += 1
-            if i >= self.__len__():
-                break
+        return iter(self.orfs)
 
     def set_priority(self, orf):
         self.priority = orf
@@ -111,7 +103,7 @@ class ORFCollection(object):
         """ Adds all entries and sequences in a fasta file to this class instance. """
         records = SeqIO.parse(file, 'fasta')
         for record in records:
-            self.orfs.append(ORF(name=record.name, seq=record.seq))
+            self.orfs.append(ORF(name=record.name, seq=str(record.seq)))
         return self
 
     def add_orfs(self, orfs):

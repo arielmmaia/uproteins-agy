@@ -17,34 +17,107 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
-import os
+import re
 
 import pandas as pd
+
 from .orflib import ORF, ORFCollection
 
 
+GFF_COLUMNS = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
+
+
+def parse_gff3_attributes(attr_str: str) -> dict[str, str]:
+    """Parse semicolon-delimited GFF3 ``key=value`` attributes safely."""
+    attrs: dict[str, str] = {}
+    for token in str(attr_str).split(";"):
+        token = token.strip()
+        if not token or "=" not in token:
+            continue
+        key, val = token.split("=", 1)
+        attrs[key.strip()] = val.strip()
+    return attrs
+
+
+def parse_gtf_attributes(attr_str: str) -> dict[str, str]:
+    """Parse semicolon-delimited GTF ``key "value"`` attributes safely."""
+    attrs: dict[str, str] = {}
+    for token in str(attr_str).split(";"):
+        token = token.strip()
+        if not token:
+            continue
+        m = re.match(r'^(\S+)\s+"([^"]*)"$', token)
+        if m:
+            attrs[m.group(1)] = m.group(2)
+        elif "=" in token:
+            key, val = token.split("=", 1)
+            attrs[key.strip()] = val.strip().strip('"')
+        else:
+            parts = token.split(None, 1)
+            if len(parts) == 2:
+                attrs[parts[0]] = parts[1].strip('"')
+    return attrs
+
+
+def _read_gff_table(gff_path) -> pd.DataFrame:
+    """Read a GFF3/GTF file skipping '#' comment lines without mutating the file."""
+    if gff_path is None:
+        return pd.DataFrame(columns=GFF_COLUMNS)
+    rows = []
+    with open(gff_path, "r") as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 9:
+                continue
+            if parts[0] == "seqname" and parts[3] == "start":
+                continue
+            rows.append(parts[:9])
+    if not rows:
+        return pd.DataFrame(columns=GFF_COLUMNS)
+    df = pd.DataFrame(rows, columns=GFF_COLUMNS)
+    df["start"] = pd.to_numeric(df["start"], errors="coerce")
+    df["end"] = pd.to_numeric(df["end"], errors="coerce")
+    df = df.dropna(subset=["start", "end"]).copy()
+    df["start"] = df["start"].astype(int)
+    df["end"] = df["end"].astype(int)
+    return df
+
+
 class RefSeqGFF(object):
-    def __init__(self, gff):
+    def __init__(self, gff=None):
         self.gff = gff
 
     def __read_gff(self):
-        df = pd.read_csv(self.gff, sep='\t', header=1)
-
-        df.columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
-
-        df = df[df["source"].isin(["RefSeq", "ena"])]
-        starts = df["start"].tolist()
-        ends = df["end"].tolist()
-        strands = df["strand"].tolist()
-        attrs = df["attributes"].tolist()
+        if self.gff is None:
+            return ORFCollection()
+        df = _read_gff_table(self.gff)
+        if df.empty:
+            return ORFCollection()
+        df = df[df["feature"].astype(str) != "region"].copy()
         orf_list = []
-        for i in range(len(attrs)):
-            name = attrs[i].split(";")[1][12:]
-            start = starts[i]
-            end = ends[i]
-            strand = strands[i]
-
-            orf = ORF(name=name, start=start, end=end, strand=strand)
+        for _, row in df.iterrows():
+            attrs = parse_gff3_attributes(row["attributes"])
+            if not attrs:
+                attrs = parse_gtf_attributes(row["attributes"])
+            # Prefer canonical gene/locus/protein identifiers; never slice fixed offsets
+            candidates = []
+            for key in ("locus_tag", "Name", "gene", "ID", "protein_id", "gene_id", "transcript_id"):
+                val = attrs.get(key)
+                if val:
+                    candidates.append(val)
+            if not candidates:
+                continue
+            primary = candidates[0]
+            orf = ORF(
+                name=primary,
+                start=int(row["start"]),
+                end=int(row["end"]),
+                strand=str(row["strand"]),
+                chromosome=str(row["seqname"]),
+            )
+            orf.aliases = candidates
             orf_list.append(orf)
         return ORFCollection().add_orfs(orf_list)
 
@@ -52,52 +125,36 @@ class RefSeqGFF(object):
         orfs = self.__read_gff()
         orf_dict = {}
         for orf in orfs:
-            orf_dict[orf.name] = orf
+            for key in getattr(orf, "aliases", [orf.name]):
+                if key not in orf_dict:
+                    orf_dict[key] = orf
         return orf_dict
 
 
 class StringTieGFF(object):
+    """Non-mutating StringTie GTF parser preserving full transcript/isoform IDs (BUG-21B1/B2)."""
+
     def __init__(self, gff):
         self.gff = gff
-        self._fix_header()
-
-    def _fix_header(self):
-        with open(self.gff, 'r') as problemo, open('scapegoat.txt', 'w') as fixed_gff:
-            fixed = []
-            lines = problemo.readlines()
-            for line in lines:
-                if '# StringTie version' in line:
-                    line = 'seqname\tsource\tfeature\tstart\tend\tscore\tstrand\tframe\tattributes\n'
-                fixed.append(line)
-            fixed_gff.writelines(fixed)
-        os.system(f'mv {self.gff} gff_unfixed.gff')
-        os.system(f'mv scapegoat.txt {self.gff}')
 
     def __read_gff(self):
-        df = pd.read_csv(self.gff, sep='\t', header=1)
-        df.columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
-        df = df[df["feature"] == "transcript"]
-        starts = df["start"].tolist()
-        ends = df["end"].tolist()
-        strands = df["strand"].tolist()
-        attrs = df["attributes"].tolist()
-
+        df = _read_gff_table(self.gff)
+        if df.empty:
+            return ORFCollection()
+        df = df[df["feature"] == "transcript"].copy()
         orf_list = []
-
-        for i in range(len(attrs)):
-            name = attrs[i].split(";")[1].split(" ")[-1].replace("\"", "")
-            if 'uproteins' in name:
-                name = '.'.join(name.split(".")[:2])
-            # if 'ref_gene_id' in attrs[i]:
-            #     name = attrs[i].split(";")[1][21:-1]
-            #
-            #     if 'rna-' in attrs[i]:
-            #         name = attrs[i].split(";")[1][20:-1]
-
-            start = starts[i]
-            end = ends[i]
-            strand = strands[i]
-            orf = ORF(name=name, start=start, end=end, strand=strand)
+        for _, row in df.iterrows():
+            attrs = parse_gtf_attributes(row["attributes"])
+            tx_id = attrs.get("transcript_id") or attrs.get("ID") or attrs.get("gene_id")
+            if not tx_id:
+                continue
+            orf = ORF(
+                name=tx_id,
+                start=int(row["start"]),
+                end=int(row["end"]),
+                strand=str(row["strand"]),
+                chromosome=str(row["seqname"]),
+            )
             orf_list.append(orf)
         return ORFCollection().add_orfs(orf_list)
 
