@@ -167,7 +167,7 @@ class StringTieGFF(object):
 
 
 _TORF_COORD_RE = re.compile(
-    r"^(?:decoy_)?tORF_(.+?)_(\d+)_(\d+)-(\d+)(?:_(?:forward|reverse|[+-])?)?$"
+    r"^(?:decoy_)?tORF_(.+?)_(\d+)(?:_extended)?_(\d+)-(\d+)(?:_(?:forward|reverse|[+-])?)?$"
 )
 _GORF_COORD_RE = re.compile(
     r"^(?:decoy_)?gORF_.*_(\d+)-(\d+)(?:_(?:forward|reverse|[+-])?)?$"

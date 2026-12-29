@@ -18,50 +18,103 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+import pathlib
+import re
+
 import pandas as pd
 from Bio import SeqIO
 
+from ...schema import ORFCatalog, normalize_peptide as _schema_normalize_peptide
 from . import ORF, ORFCollection
 from ..conversion import Translator
-from ..locus import StringTieGFF
+from ..locus import StringTieGFF, parse_transcript_orf_id
 from ..transcriptomics import TranscriptExtractor
+
+_ORF_COORD_SUFFIX_RE = re.compile(r"_\d+-\d+(?:_(?:forward|reverse|[+-])?)?$")
+_DNA_ALPHABET = frozenset("ATGCNatgcn")
+_DEFAULT_STARTS = ("TTG", "CTG", "ATT", "ATC", "ATA", "ATG", "GTG")
+_DEFAULT_STOPS = ("TAA", "TAG", "TGA")
 
 
 class AltCodons(object):
-    def __init__(self, file, genome, maxsize, subset="Genome", transcriptome_gff=None, assembly=None, testing=False):
-        """ I hate this code """
+    def __init__(
+        self,
+        file,
+        genome,
+        maxsize,
+        subset="Genome",
+        transcriptome_gff=None,
+        assembly=None,
+        testing=False,
+        starts=None,
+        stops=None,
+        proteome=None,
+        catalog_path=None,
+    ):
+        """Identify, extend, and rank alternative start codons sharing a stop codon."""
         self.subset = subset
         self.testing = testing
+        self.starts = [str(c).upper() for c in (starts if starts is not None else _DEFAULT_STARTS)]
+        self.stops = [str(c).upper() for c in (stops if stops is not None else _DEFAULT_STOPS)]
         self.tORFs = self.__check_transcriptome(transcriptome_gff, assembly)
-        self.maxsize = maxsize
+        self.maxsize = int(maxsize) if maxsize is not None else 300
+        self.proteome_seqs = self._load_proteome_seqs(proteome)
+        self.catalog_index = (
+            ORFCatalog(catalog_path).read_index()
+            if (catalog_path is not None and pathlib.Path(catalog_path).is_file())
+            else {}
+        )
         self.df = pd.read_csv(file, sep='\t')
         self.__check_testing()
         self.coordinates = self.df["Genome Coordinates"].tolist()
         self.names = self.df["Protein"].tolist()
-
         self.proteinSequences = self.df["ORF Sequence"].tolist()
-        # for i in self.proteinSequences:
-            # if i == 'nan':
-            # print(i)
 
-        # print(self.proteinSequences)
         self.__genome_records = list(SeqIO.parse(genome, 'fasta'))
-        self.genome_seqs = {str(record.id): str(record.seq) for record in self.__genome_records}
+        self.genome_seqs = {str(record.id): str(record.seq).upper() for record in self.__genome_records}
         self.genome_seq = list(self.genome_seqs.values())
+        self.locus_peptides: dict[str, list[str]] = {}
 
         self.alternatives = self.__fetch_orfs()
         self.alternatives = self.__extract_peptides()
 
-    def _resolve_genome_seq(self, orf_or_name) -> str:
-        """Resolve contig sequence for an ORF object or protein header name (BUG-15)."""
+    @staticmethod
+    def _load_proteome_seqs(proteome) -> set[str]:
+        if proteome is None:
+            return set()
+        if isinstance(proteome, (str, pathlib.Path)):
+            path = pathlib.Path(proteome)
+            if not path.is_file():
+                return set()
+            return {
+                str(rec.seq).strip().upper()
+                for rec in SeqIO.parse(str(path), "fasta")
+                if str(rec.seq).strip()
+            }
+        return {str(s).strip().upper() for s in proteome if str(s).strip()}
+
+    def _resolve_contig_id(self, orf_or_name) -> str:
+        """Resolve exact contig identifier for an ORF object or protein header (BUG-15, BUG-10E)."""
         chrom = getattr(orf_or_name, "chromosome", None)
         if chrom is not None and str(chrom) in self.genome_seqs:
-            return self.genome_seqs[str(chrom)]
+            return str(chrom)
         name = str(getattr(orf_or_name, "name", orf_or_name) or "")
-        for contig_id, seq in self.genome_seqs.items():
-            if f"_{contig_id}_" in name or name.startswith(f"gORF_{contig_id}_") or name.startswith(f"ORF_{contig_id}_"):
-                return seq
-        return next(iter(self.genome_seqs.values())) if self.genome_seqs else ""
+        if name in self.catalog_index and self.catalog_index[name].contig in self.genome_seqs:
+            return self.catalog_index[name].contig
+        # Match longest contig ID first to avoid prefix collisions (e.g. chr10 vs chr1)
+        for contig_id in sorted(self.genome_seqs.keys(), key=len, reverse=True):
+            if (
+                f"_{contig_id}_" in name
+                or name.startswith(f"gORF_{contig_id}_")
+                or name.startswith(f"ORF_{contig_id}_")
+            ):
+                return contig_id
+        return next(iter(self.genome_seqs.keys())) if self.genome_seqs else ""
+
+    def _resolve_genome_seq(self, orf_or_name) -> str:
+        """Resolve contig sequence for an ORF object or protein header name (BUG-15)."""
+        contig_id = self._resolve_contig_id(orf_or_name)
+        return self.genome_seqs.get(contig_id, "")
 
     def __check_testing(self):
         if self.testing:
@@ -72,26 +125,29 @@ class AltCodons(object):
             self.subset = "Transcriptome"
             assembly = TranscriptExtractor(assembly=transcripts_fasta)
             transcripts = assembly.get_transcripts()
-            gff = StringTieGFF(gff)
-            orf_dict = gff.get_dict()
-            for gene in orf_dict:
-                orf = orf_dict[gene]
-                if 'uproteins' in orf.name:
-                    rna = '.'.join(orf.name.split(".")[:2])
-                    print(rna)
-                elif 'gene' in orf.name:
-                    rna = orf.name[5:]
-                elif 'rna' in orf.name:
-                    rna = orf.name[4:]
+            gff_obj = StringTieGFF(gff)
+            orf_dict = gff_obj.get_dict()
+            for gene, orf in orf_dict.items():
+                if orf.name in transcripts:
+                    orf.transcript = transcripts[orf.name]
+                elif orf.name.startswith("gene-") and orf.name[5:] in transcripts:
+                    orf.transcript = transcripts[orf.name[5:]]
+                elif orf.name.startswith("rna-") and orf.name[4:] in transcripts:
+                    orf.transcript = transcripts[orf.name[4:]]
                 else:
-                    rna = orf.name
-                orf.transcript = transcripts[rna]
-
+                    orf.transcript = transcripts.get(gene, "")
             return orf_dict
+        return None
 
     def __split_coords(self, i):
-        splat = self.coordinates[i].split("-")
-        if 'reverse' in self.names[i]:
+        name = str(self.names[i])
+        if name in self.catalog_index:
+            rec = self.catalog_index[name]
+            if rec.strand == "-":
+                return int(rec.genome_end), int(rec.genome_start), "reverse"
+            return int(rec.genome_start), int(rec.genome_end), "forward"
+        splat = str(self.coordinates[i]).split("-")
+        if 'reverse' in name:
             start = splat[1]
             end = splat[0]
             strand = 'reverse'
@@ -102,467 +158,361 @@ class AltCodons(object):
         return int(start), int(end), strand
 
     def __get_transcript_name(self, entry):
-        gene = entry.split("_")[1]
-        if 'gene' in gene:
-            name = gene
-        elif 'rna' in gene:
-            name = gene
-        else:
-            splat = gene.split(".")
-            name = '.'.join(splat[:2])
-        return name
+        clean = str(entry).strip()
+        if clean in self.catalog_index and self.catalog_index[clean].transcript_id:
+            return self.catalog_index[clean].transcript_id
+        tx_id, _, _ = parse_transcript_orf_id(clean)
+        if tx_id is not None:
+            return tx_id
+        return clean
 
     def __get_transcript_coordinates(self, entry):
-        splat = entry.split("_")
-        coords = splat[len(splat)-2].split("-")
-        start, end = coords[0], coords[1]
-        return int(start), int(end)
+        clean = str(entry).strip()
+        if clean in self.catalog_index:
+            rec = self.catalog_index[clean]
+            if rec.transcript_start is not None and rec.transcript_end is not None:
+                return int(rec.transcript_start), int(rec.transcript_end)
+        _, start, end = parse_transcript_orf_id(clean)
+        if start is not None and end is not None:
+            return int(start), int(end)
+        raise ValueError(f"Unable to parse transcript coordinates from {entry!r}")
 
     def __fetch_orfs(self):
-        """
-        :returns a dictionary containing all ORFs with alternative START codons for a given STOP codon.
-        """
-        alt_check = {}
-        alternatives = {}
-        print('fetching orfs')
+        """Group initial ORFs by canonical locus key: (contig, strand, stop) or (transcript, stop)."""
+        alt_check: dict[str, set[int]] = {}
+        alternatives: dict[str, ORFCollection] = {}
         for i in range(len(self.names)):
             if self.subset == "Genome":
-                name = self.names[i]
+                name = str(self.names[i])
                 start, end, strand = self.__split_coords(i)
                 transcript = None
+                contig_id = self._resolve_contig_id(name)
+                contig_seq = self.genome_seqs.get(contig_id, "")
+                tx_name = None
             elif self.subset == "Transcriptome":
-                name = self.__get_transcript_name(self.names[i])
+                tx_name = self.__get_transcript_name(self.names[i])
                 start, end = self.__get_transcript_coordinates(self.names[i])
                 strand = 'forward'
-                transcript = self.tORFs[name].transcript
-            contig_seq = self._resolve_genome_seq(self.names[i]) if self.subset == "Genome" else ""
+                tx_rec = self.tORFs[tx_name]
+                transcript = str(tx_rec.transcript).upper()
+                contig_id = getattr(tx_rec, "chromosome", None) or tx_name
+                contig_seq = ""
+            else:
+                raise ValueError(f"Unsupported subset: {self.subset!r}")
+
             if strand == 'forward':
                 if self.subset == "Genome":
                     seq = contig_seq[start - 1: end]
                 else:
                     seq = transcript[start - 1: end]
             else:
-                seq = contig_seq[end - 1: start][::-1]
-                to_comp = Translator(seq)
-                seq = to_comp.complement()
+                seq = self.complement(contig_seq[end - 1: start][::-1])
 
-            orf = ORF(name=self.names[i], start=int(start), end=int(end), seq=seq, strand=strand, protein_sequence=self.proteinSequences[i])
+            orf = ORF(
+                name=str(self.names[i]),
+                start=int(start),
+                end=int(end),
+                seq=seq,
+                strand=strand,
+                chromosome=contig_id,
+                protein_sequence=self.proteinSequences[i],
+            )
             orf.transcript = transcript
             orf = self.__fetch_codons(orf)
-            orf.transcriptName = name
-            identifier = self.__define_identifier(end, transcript_name=orf.transcriptName)
+            orf.transcriptName = tx_name if self.subset == "Transcriptome" else str(self.names[i])
+            identifier = self.__define_identifier(
+                end,
+                transcript_name=tx_name,
+                contig=contig_id,
+                strand=strand,
+            )
             if identifier not in alt_check:
-                alt_check[identifier] = []
-            # if start not in alt_check[end]:
-            #     alt_check[end].append(start)
+                alt_check[identifier] = set()
             if identifier not in alternatives:
                 alternatives[identifier] = ORFCollection()
             if start not in alt_check[identifier]:
                 alternatives[identifier].add_orf(orf)
-                alt_check[identifier].append(start)
-        print('done fetching')
+                alt_check[identifier].add(start)
         return alternatives
 
-    def __define_identifier(self, orf_end, transcript_name=None):
+    def __define_identifier(self, orf_end, transcript_name=None, contig=None, strand=None):
+        """Canonical locus key preventing opposite-strand and multi-contig collisions (BUG-10E)."""
         if self.subset == "Genome":
-            identifier = orf_end
-        else:
-            identifier = f'{transcript_name}_{orf_end}'
-        return identifier
+            contig_part = contig if contig else (next(iter(self.genome_seqs.keys())) if self.genome_seqs else "genome")
+            strand_sign = "-" if str(strand).lower() in ("reverse", "-") else "+"
+            return f"{contig_part}:{strand_sign}:{int(orf_end)}"
+        return f"{transcript_name}:{int(orf_end)}"
 
     def sort_by_coordinates(self):
-        """ Sorts the alternative ORFs inside self.alternatives by their start codons. """
-        print('sorting by coordinates')
+        """Sort alternative ORFs in each locus from most-upstream to most-downstream start."""
         for alts in self.alternatives:
-            starts = []
-            for alt in self.alternatives[alts]:
-                if len(starts) == 0:
-                    starts.append(alt)
-                else:
-                    if alt.strand == 'forward':
-                        if starts[0].start > alt.start:
-                            starts.insert(0, alt)
-                        else:
-                            starts.append(alt)
-                    else:
-                        if starts[0].start < alt.start:
-                            starts.insert(0, alt)
-                        else:
-                            starts.append(alt)
-            self.alternatives[alts] = ORFCollection()
-            self.alternatives[alts].add_orfs(starts)
-        # total = []
-        # for stop in self.alternatives:
-        #     for i in self.alternatives[stop]:
-        #         total.append(f'{i.name} {i.MSPeptides} {i.start_codon} {i.proteinSequence}\n')
-        # with open('teste_peptide_sort.txt', 'w') as out:
-        #     out.writelines(total)
+            orfs = list(self.alternatives[alts])
+            if not orfs:
+                continue
+            if orfs[0].strand == 'reverse':
+                orfs.sort(key=lambda o: (-int(o.start), str(o.name)))
+            else:
+                orfs.sort(key=lambda o: (int(o.start), str(o.name)))
+            col = ORFCollection()
+            col.add_orfs(orfs)
+            self.alternatives[alts] = col
 
     def sort_by_atg(self):
-        """ Gives priority to ATG when sorting ORFs. """
-        print('sorting by atgs')
+        """Give priority to canonical ATG starts, breaking ties by longest ORF."""
         for alts in self.alternatives:
-            # print(f'Alts: {alts}')
-            atgs = []
-            for alt in self.alternatives[alts]:
-                if len(atgs) == 0:
-                    atgs.append(alt)
-                else:
-                    if alt.start_codon == "ATG":
-                        if atgs[0].start_codon != "ATG":  # if the alt start at position 0 is not ATG, changes priority
-                            atgs.insert(0, alt)  # to this ORF in the collection
-                        else:  # if it is an ATG, check which one is closer to the closest upstream STOP codon
-                            if alt.strand == 'forward':
-                                if atgs[0].start > alt.start:
-                                    atgs.insert(0, alt)
-                                else:
-                                    atgs.append(alt)
-                            elif alt.strand == 'reverse':
-                                if atgs[0].start < alt.start:
-                                    atgs.insert(0, alt)
-                                else:
-                                    atgs.append(alt)
-                    else:       # checks priority for alternative START codons. In the absence of an ATG, checks which
-                        if atgs[0].start_codon != "ATG":  # alternative is closer to the closest upstream STOP codon
-                            if alt.strand == 'forward':
-                                if atgs[0].start > alt.start:
-                                    atgs.insert(0, alt)
-                                else:
-                                    atgs.append(alt)
-                            elif alt.strand == 'reverse':
-                                if atgs[0].start < alt.start:
-                                    atgs.insert(0, alt)
-                                else:
-                                    atgs.append(alt)
-                        else:
-                            atgs.append(alt)
-                # print([(alt.name, alt.start, alt.start_codon) for alt in atgs])
-            self.alternatives[alts] = ORFCollection()
-            self.alternatives[alts].add_orfs(atgs)
-            # print([(alt.name, alt.start, alt.start_codon, alt.seq) for alt in self.alternatives[alts]])
-        # total = []
-        # for stop in self.alternatives:
-        #     for i in self.alternatives[stop]:
-        #         total.append(f'{i.name} {i.MSPeptides} {i.start_codon} {i.proteinSequence}\n')
-        # with open('teste_peptide_sort.txt', 'w') as out:
-        #     out.writelines(total)
-            # print(len(self.alternatives))
+            orfs = list(self.alternatives[alts])
+            if not orfs:
+                continue
+            orfs.sort(
+                key=lambda o: (
+                    0 if o.start_codon == "ATG" else 1,
+                    -abs(int(o.end) - int(o.start)) - 1,
+                    str(o.name),
+                )
+            )
+            col = ORFCollection()
+            col.add_orfs(orfs)
+            self.alternatives[alts] = col
 
     def __fetch_codons(self, orf):
-        """ :returns the nucleotide sequence of the start codon for a given ORF. """
-        # print('fetch_codons')
-        nucs = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G'}
-        # if self.subset == "Genome":
-        #     sequence = self.genome_seq[0]
-        # else:
-        #     sequence = orf.transcript
+        """Return ORF with populated 3-nt ``start_codon`` on the coding strand."""
         sequence = self.__check_subset(orf)
         if orf.strand == 'forward':
-            # if self.subset == "Genome":
-            s_codon = sequence[orf.start-1: orf.start+2]
-            # else:
-            #     s_codon = orf.transcript[orf.start-1 : orf.start+2]
+            s_codon = sequence[orf.start - 1: orf.start + 2].upper()
         else:
-            to_reverse = sequence[orf.start-3: orf.start][::-1]
-            s_codon = ""
-            for nuc in to_reverse:
-                s_codon += nucs[nuc]
+            to_reverse = sequence[orf.start - 3: orf.start][::-1].upper()
+            s_codon = self.complement(to_reverse)
         orf.start_codon = s_codon
         return orf
 
     def __check_subset(self, orf):
         if self.subset == "Genome":
-            sequence = self._resolve_genome_seq(orf)
-        else:
-            sequence = orf.transcript
-        return sequence
+            return self._resolve_genome_seq(orf)
+        return orf.transcript
 
     def __check_transcript(self, orf):
         if self.subset == "Genome":
-            transcript = None
-        else:
-            transcript = orf.transcript
-        return transcript
+            return None
+        return orf.transcript
 
-    def extend_orfs(self, args):
-        """ note: call this function first. From now on, it's pure black magic. As this is getting kinda complex,
-        to hell with python PEPs. I must remind myself to improve the readability of this chaotic mess. """
-        print("extending ORFS")
-        new_alts = {}
-        for alts in self.alternatives:
-            for alt in self.alternatives[alts]:
-                nucs = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G'}
-                sequence = self.__check_subset(alt)
+    def extend_orfs(self, args=None):
+        """Extend each locus ORF upstream in-frame up to the first stop codon, contig boundary, or maxsize.
+
+        Fixes BUG-10A (maxsize + _ANNO proteome check), BUG-10B (lineage preservation),
+        BUG-10C (forward pos 1..3), BUG-10D (bounded reverse loop), and BUG-09D (deep-copied peptides).
+        """
+        starts = {
+            str(c).upper()
+            for c in (getattr(args, "starts", None) if args is not None else None or self.starts)
+        }
+        stops = {
+            str(c).upper()
+            for c in (getattr(args, "stops", None) if args is not None else None or self.stops)
+        }
+        new_alts: dict[str, list[ORF]] = {}
+
+        for identifier, collection in self.alternatives.items():
+            for alt in collection:
+                sequence = self.__check_subset(alt).upper()
                 transcript = self.__check_transcript(alt)
                 if alt.strand == 'forward':
-                    i = 3
-                    extend = True
-                    extended = 'same'
-                    position = 0
-                    seq = "dummy"
-                    while extend and (alt.start - i) > 0:
-                        s_codon = sequence[alt.start - i - 1: alt.start - i + 2]
-                        real_start = sequence[alt.start + 2 - i: alt.start - i + 5]
-                        if real_start in args.starts:
-                            extended = real_start
-                            position = alt.start - i
-                            seq = sequence[alt.start-i+2: alt.end]
-                            self.__add_extended(new_alts, position, alt, extended, seq, transcript=transcript,
-                                                transcript_name=alt.transcriptName)
-
-                        if s_codon in args.stops:
-                            extend = False
-                        i += 3
+                    cand_start = int(alt.start) - 3
+                    while cand_start >= 1:
+                        codon = sequence[cand_start - 1: cand_start + 2]
+                        if len(codon) < 3 or codon in stops:
+                            break
+                        orf_len_nt = int(alt.end) - cand_start + 1
+                        if orf_len_nt > self.maxsize:
+                            break
+                        if codon in starts:
+                            ext_dna = sequence[cand_start - 1: int(alt.end)]
+                            ext_aa = Translator(ext_dna).translate()
+                            if ext_aa not in self.proteome_seqs:
+                                self.__add_extended(
+                                    new_alts=new_alts,
+                                    identifier=identifier,
+                                    cand_start=cand_start,
+                                    alt=alt,
+                                    s_codon=codon,
+                                    seq=ext_dna,
+                                    protein_seq=ext_aa,
+                                    transcript=transcript,
+                                    transcript_name=alt.transcriptName,
+                                )
+                        cand_start -= 3
                 else:
-                    i = 3
-                    extend = True
-                    transcript = None
-                    contig_seq = self._resolve_genome_seq(alt)
-                    while extend:
-                        ex_start = contig_seq[alt.end - 1: alt.start + i][::-1]
-                        ex_seq = self.complement(ex_start)
+                    contig_seq = self._resolve_genome_seq(alt).upper()
+                    seq_len = len(contig_seq)
+                    cand_start = int(alt.start) + 3
+                    while cand_start <= seq_len:
+                        raw_codon = contig_seq[cand_start - 3: cand_start]
+                        if len(raw_codon) < 3:
+                            break
+                        codon = self.complement(raw_codon[::-1])
+                        if codon in stops:
+                            break
+                        orf_len_nt = cand_start - int(alt.end) + 1
+                        if orf_len_nt > self.maxsize:
+                            break
+                        if codon in starts:
+                            ext_dna = self.complement(contig_seq[int(alt.end) - 1: cand_start][::-1])
+                            ext_aa = Translator(ext_dna).translate()
+                            if ext_aa not in self.proteome_seqs:
+                                self.__add_extended(
+                                    new_alts=new_alts,
+                                    identifier=identifier,
+                                    cand_start=cand_start,
+                                    alt=alt,
+                                    s_codon=codon,
+                                    seq=ext_dna,
+                                    protein_seq=ext_aa,
+                                    transcript=None,
+                                    transcript_name=alt.transcriptName,
+                                )
+                        cand_start += 3
 
-                        ex_codon = contig_seq[alt.start + i - 3:alt.start + i][::-1]
-                        ex_codon = self.complement(ex_codon)
-                        i += 3
-                        if ex_codon in args.starts:
-                            self.__add_extended(alt=alt, new_alts=new_alts, s_codon=ex_codon, seq=ex_seq,
-                                                start_pos=alt.start +i-6, transcript=transcript)
-                            # print(alt.start+i-3, alt.end)
-                            # print(ex_seq)
-                        if ex_codon in args.stops:
-                            extend = False
-
-                    # i = 6
-                    # extend = True
-                    # extended = 'same'
-                    # position = 0
-                    # start_pos = 0
-                    # end_pos = 0
-                    # seq = 'dummy'
-                    # print(alt.start, alt.end)
-                    # while extend:
-                    #     to_rev = self.genome_seq[0][alt.start - i: alt.start - i + 3][::-1]
-                    #     s_codon = ""
-                    #     for nuc in to_rev:
-                    #         s_codon += nucs[nuc]
-                    #     real_start_to_rev = self.genome_seq[0][alt.start - i + 3: alt.start + 6 - i][::-1]
-                    #     real_start = ""
-                    #     for nuc in real_start_to_rev:
-                    #         real_start += nucs[nuc]
-                    #     print(real_start)
-                    #
-                    #     if real_start in args.starts:
-                    #         extended = real_start
-                    #         position = alt.start - i
-                    #         extended = real_start
-                    #         position = alt.start - i
-                    #         start_pos = alt.end - i + 5
-                    #         end_pos = alt.end+i - 4
-                    #         seq_to_rev = self.genome_seq[0][alt.end - i: alt.start][::-1]
-                    #         # seq_to_rev = seq_to_rev[::-1]
-                    #         seq = ""
-                    #         for nuc in seq_to_rev:
-                    #             seq += nucs[nuc]
-                    #         print(seq)
-                    #         new_alts, extend = self.__check_length(seq, alt, new_alts, i)
-                    #         self.__add_extended(new_alts, position, alt, extended, seq)
-                    #     if real_start in args.starts:
-                    #         ...
-                    #     if s_codon in args.stops:
-                    #         print(f'stop: {s_codon}')
-                    #         extend = False
-                    #         print(f'real start: {real_start}')
-                    #         if extended != 'same':
-                    #             new_alts = self.__add_extended(new_alts, position, alt, extended, seq)
-                    #         # print(seq)
-                    #         print(alt.end + i - 4, alt.start - i + 4)
-                    #         print("STOP RIGHT THERE MATE")
-                    #         print(extended)
-                    #     i += 3
         self.__add_new_alts(new_alts)
-        print('done extending')
+        return self
 
     @staticmethod
     def complement(seq):
         nucs = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G'}
-        c = ""
-        for nuc in seq:
-            c += nucs[nuc]
-        return c
+        return "".join(nucs[nuc] for nuc in seq.upper())
 
     def __add_new_alts(self, new_alts):
-        """ adds the extended ORFS to self.alternatives, so they may be compared to see which one has priority based
-        on start codons composition and position. """
-        for alt in new_alts:
-            # print(new_alts[alt])
-            # print(alt)
-            # print(self.alternatives)
-            # if 'Discard' not in new_alts[alt]:
-            # print([(orf.name, orf.start, orf.end, orf.seq) for orf in new_alts[alt]])
-            self.alternatives[str(alt)].add_orfs(new_alts[alt])
+        """Append deduplicated extended ORFs into their canonical locus collections."""
+        for identifier, ext_orfs in new_alts.items():
+            collection = self.alternatives[identifier]
+            existing_starts = {int(o.start) for o in collection}
+            to_add = []
+            for orf in ext_orfs:
+                if int(orf.start) not in existing_starts:
+                    existing_starts.add(int(orf.start))
+                    to_add.append(orf)
+            if to_add:
+                collection.add_orfs(to_add)
         return self
 
-    def __check_length(self, seq, alt, new_alts, i):
-        """ Deprecated """
-        # extend = True
-        if i > self.maxsize:
-            # extend = False
-            orf = ORF(name='Discard', end=alt.end, start=alt.start, seq=seq, strand=alt.strand)
-            orf.shineDalgarno = alt.shineDalgarno
-            orf.freeEnergy = alt.freeEnergy
-            if alt.end not in new_alts:
-                new_alts[alt.end] = [orf]
-            else:
-                new_alts[alt.end].insert(0, orf)
-        return new_alts
-
-    def __add_extended(self, new_alts, start_pos, alt, s_codon, seq, transcript, transcript_name=None):
-        orf = ORF(name=f'{alt.name[:5]}_extended_{start_pos+3}-{alt.end}_{alt.strand}',
-                  strand=alt.strand, start=start_pos+3, end=alt.end, seq=seq, transcript=transcript)
-        orf.start_codon = s_codon
-        orf.MSPeptides = alt.MSPeptides
+    def __add_extended(
+        self,
+        new_alts,
+        identifier,
+        cand_start,
+        alt,
+        s_codon,
+        seq,
+        protein_seq,
+        transcript,
+        transcript_name=None,
+    ):
+        lineage = _ORF_COORD_SUFFIX_RE.sub("", str(alt.name).strip())
+        strand_suffix = f"_{alt.strand}" if self.subset == "Genome" else "_"
+        ext_name = f"{lineage}_extended_{cand_start}-{alt.end}{strand_suffix}"
+        orf = ORF(
+            name=ext_name,
+            strand=alt.strand,
+            start=int(cand_start),
+            end=int(alt.end),
+            seq=seq,
+            chromosome=alt.chromosome,
+            transcript=transcript,
+            protein_sequence=protein_seq,
+            start_codon=s_codon,
+        )
+        orf.parent_orf_id = alt.name
         orf.transcriptName = transcript_name
-        identifier = self.__define_identifier(orf_end=orf.end, transcript_name=transcript_name)
-        if identifier not in new_alts:
-            new_alts[identifier] = [orf]
-        else:
-            new_alts[identifier].append(orf)
+        # BUG-09D: deep copy locus peptides (never shallow alias alt.MSPeptides) and re-scan
+        locus_peps = self.locus_peptides.get(identifier, list(alt.MSPeptides))
+        orf.MSPeptides = [pep for pep in locus_peps if pep in protein_seq]
+        new_alts.setdefault(identifier, []).append(orf)
         return new_alts
 
     def sort_by_shine(self):
-        """
-        Sorts the ORFs by their free energy when binding to the 16S rRNA. If no alternative START of a given STOP has
-        any Shine-Dalgarno sequences (free energy >= 0) upstream from their START codon, these ORFs are not sorted at
-        all.
-        :return: dictionary containing ORFCollections with ORFs sorted by the presence or absence of Shine-Dalgarno
-        sequences upstream from their START.
-        """
-        print('sorting by RBS')
+        """Sort each locus by Shine-Dalgarno free energy without duplicates (BUG-09B) or None crash (BUG-09C)."""
         alternatives = {}
-        for stop in self.alternatives:
-            ignore = False
-            sorted_orfs = [orf for orf in self.alternatives[stop]]
-            no_sd = 0  # marks the number of sequences without a SD sequence. If this is equal to the number of
-            # alternative starts, change ignore to True. Then, these ORFs should not be sorted by SD.
-            for alt in self.alternatives[stop]:
-                if alt.freeEnergy < 0:
-                    if len(sorted_orfs) > 0:
-                        if alt.freeEnergy < sorted_orfs[0].freeEnergy:
-                            sorted_orfs.insert(0, alt)
-                    else:
-                        sorted_orfs.append(alt)
-                else:
-                    sorted_orfs.append(alt)
-                    no_sd += 1
-                if no_sd == len(self.alternatives[stop]):
-                    ignore = True
-            if stop not in alternatives:
-                if not ignore:
-                    alternatives[stop] = ORFCollection()
-                    alternatives[stop].add_orfs(sorted_orfs)
-                else:
-                    alternatives[stop] = self.alternatives[stop]
-            else:
-                if not ignore:
-                    alternatives[stop].add_orfs(sorted_orfs)
-                else:
-                    alternatives[stop] = self.alternatives[stop]
-        # for stop in alternatives:
-            # for alt in alternatives[stop]:
-            # print('shine:', [(stop, alt.freeEnergy, alt.name, alt.start, alt.shineDalgarno) for alt in alternatives[stop]])
-        # total = []
-        # for stop in alternatives:
-        #     i = 0
-        #     for i in alternatives[stop]:
-        #         if i == 0:
-        #             total.append('__________________________________________\n')
-        #         total.append(f'{i.name} {i.MSPeptides} {i.start_codon} {i.proteinSequence} {i.shineDalgarno} '
-        #                      f'{i.freeEnergy}\n')
-        #     total.append('__________________________________________\n')
-        # with open('teste_peptide_sort.txt', 'w') as out:
-        #     out.writelines(total)
+        for stop, collection in self.alternatives.items():
+            orfs = list(collection)
+            has_valid = any(o.freeEnergy is not None and o.freeEnergy < 0 for o in orfs)
+            if not has_valid:
+                col = ORFCollection()
+                col.add_orfs(orfs)
+                alternatives[stop] = col
+                continue
+            with_sd = [o for o in orfs if o.freeEnergy is not None and o.freeEnergy < 0]
+            without_sd = [o for o in orfs if o.freeEnergy is None or o.freeEnergy >= 0]
+            with_sd.sort(key=lambda o: float(o.freeEnergy))
+            col = ORFCollection()
+            col.add_orfs(with_sd + without_sd)
+            alternatives[stop] = col
         self.alternatives = alternatives
         return alternatives
 
-
     def __extract_peptides(self):
-        peptides = self.df["Peptide"].tolist()
-        # print(peptides)
-        def format_pep(pep):
-            fixed = ""
-            # print(pep)
-            for i in pep:
-                if i.isalpha():
-                    fixed += i
-            return fixed
+        if "Peptide" in self.df.columns:
+            raw_peps = self.df["Peptide"].tolist()
+        elif "Fixed Peptides" in self.df.columns:
+            raw_peps = self.df["Fixed Peptides"].tolist()
+        else:
+            raw_peps = []
 
-        fixed_peps = []
-        for pep in peptides:
-            fixed = format_pep(pep)
-            fixed_peps.append(fixed)
-        alts_with_peps = {}
-        for stop in self.alternatives:
-            for alt in self.alternatives[stop]:
+        fixed_peps: list[str] = []
+        for pep in raw_peps:
+            if pd.isna(pep) or not str(pep).strip():
+                continue
+            try:
+                fixed_peps.append(_schema_normalize_peptide(str(pep)))
+            except ValueError:
+                fixed = "".join(ch for ch in str(pep) if ch.isalpha()).upper()
+                if fixed:
+                    fixed_peps.append(fixed)
+
+        alts_with_peps: dict[str, ORFCollection] = {}
+        for stop, collection in self.alternatives.items():
+            locus_seen: list[str] = []
+            for alt in collection:
+                prot_seq = alt.proteinSequence if alt.proteinSequence is not None else (alt.seq or "")
                 for pep in fixed_peps:
-                    if pep not in alt.MSPeptides and pep in alt.proteinSequence:
-                        # if pep in alt.proteinSequence:
-                        alt.MSPeptides.append(pep)
-                            # print(alt.MSPeptides, alt.proteinSequence, pep)
-                            # break
-                if str(stop) not in alts_with_peps:
-                    alts_with_peps[str(stop)] = ORFCollection()
-                    alts_with_peps[str(stop)].add_orf(alt)
-                elif str(stop) in alts_with_peps:
-                    alts_with_peps[str(stop)].add_orf(alt)
+                    if pep in prot_seq:
+                        if pep not in alt.MSPeptides:
+                            alt.MSPeptides.append(pep)
+                        if pep not in locus_seen:
+                            locus_seen.append(pep)
+                alts_with_peps.setdefault(stop, ORFCollection()).add_orf(alt)
+            self.locus_peptides[stop] = locus_seen
         return alts_with_peps
 
     def sort_by_peptides(self):
-        print('sorting by ms peptides')
+        """Re-scan locus peptides on every candidate (including extensions) and sort by peptide support."""
         pep_sorted = {}
-        total = []
-        for stop in self.alternatives:
+        for stop, collection in self.alternatives.items():
+            locus_peps = self.locus_peptides.get(stop, [])
             orfs = []
-            for alt in self.alternatives[stop]:
-                to_trans = Translator(alt.seq)
-                alt.proteinSequence = to_trans.translate()
-                alt.filter_peptides()
-                if len(orfs) > 0:
-                    if len(alt.MSPeptides) > len(orfs[0].MSPeptides):
-                        orfs.insert(0, alt)
+            for alt in collection:
+                if alt.proteinSequence is None and alt.seq:
+                    if set(str(alt.seq)).issubset(_DNA_ALPHABET) and len(str(alt.seq)) >= 3:
+                        alt.proteinSequence = Translator(str(alt.seq).upper()).translate()
                     else:
-                        orfs.append(alt)
-                else:
-                    orfs.append(alt)
-            if stop not in pep_sorted:
-                pep_sorted[stop] = ORFCollection()
-                pep_sorted[stop].add_orfs(orfs)
-            else:
-                pep_sorted[stop].add_orfs(orfs)
-        """ FOR DEBUGGING """
-        for stop in pep_sorted:
-            i = 0
-            for i in pep_sorted[stop]:
-                if i == 0:
-                    total.append('__________________________________________\n')
-                total.append(f'{i.name} {i.MSPeptides} {i.start_codon} {i.proteinSequence} {i.shineDalgarno} '
-                             f'{i.freeEnergy}\n')
-
-            total.append('__________________________________________\n')
-
-        with open('teste_peptide_sort.txt', 'w') as out:
-            out.writelines(total)
-            # print([('start', orf.name, orf.MSPeptides) for orf in self.alternatives[stop]])
-
+                        alt.proteinSequence = str(alt.seq)
+                prot_seq = alt.proteinSequence if alt.proteinSequence is not None else ""
+                # Ensure candidate has its own list and includes all matching locus peptides (BUG-09D)
+                alt.MSPeptides = list(alt.MSPeptides)
+                for pep in locus_peps:
+                    if pep in prot_seq and pep not in alt.MSPeptides:
+                        alt.MSPeptides.append(pep)
+                alt.filter_peptides()
+                orfs.append(alt)
+            orfs.sort(key=lambda o: -len(o.MSPeptides))
+            col = ORFCollection()
+            col.add_orfs(orfs)
+            pep_sorted[stop] = col
         self.alternatives = pep_sorted
         return pep_sorted
 
     def get_priorities(self):
-        """ :returns the entries that have top priority for their START codons. """
-        pep_list = {}
+        """Return top-ranked ORF name per locus."""
+        priorities = []
         for stop in self.alternatives:
-            # pep_list.append(self.alternatives[stop])
             for orf in self.alternatives[stop]:
-                pep_list[stop] = [orf]
+                priorities.append(orf.name)
                 break
-        return pep_list
+        return priorities

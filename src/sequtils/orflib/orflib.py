@@ -23,7 +23,7 @@ from Bio import SeqIO
 class ORF(object):
     def __init__(self, name=None, seq=None, start=None, end=None, cds=None, strand=None, chromosome=None,
                  transcript=None, origin=None, appearances=1, experiment=None, protein_sequence=None,
-                 free_energy=None, shine=None, start_codon=None):
+                 free_energy=None, shine=None, start_codon=None, ms_peptides=None):
         self.name = name
         self.seq = seq
         self.start = start
@@ -38,7 +38,7 @@ class ORF(object):
         self.freeEnergy = free_energy
         self.proteinSequence = protein_sequence
 
-        self.MSPeptides = []
+        self.MSPeptides = list(ms_peptides) if ms_peptides is not None else []
 
         # for spectral counting
         self.appearances = appearances
@@ -57,9 +57,9 @@ class ORF(object):
         return len(self.seq) if self.seq is not None else 0
 
     def filter_peptides(self):
-        for pep in self.MSPeptides:
-            if pep not in self.proteinSequence:
-                self.MSPeptides.remove(pep)
+        seq_to_check = self.proteinSequence if self.proteinSequence is not None else (self.seq or "")
+        self.MSPeptides = [pep for pep in self.MSPeptides if pep in seq_to_check]
+        return self
 
     def find_ms_peptides(self):
         if self.start is None or self.end is None:
