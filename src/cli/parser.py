@@ -520,6 +520,22 @@ _validate_parser.add_argument(
     help="Whether transcriptome database was generated or not. If the "
     "transcriptome database was not generated, ignore this."
 )
+_validate_parser.add_argument(
+    "--model-manifest",
+    dest="model_manifest",
+    type=_types.FilePath,
+    default=None,
+    help="Optional path to a custom Contract 4 model_manifest.json overriding the bundled "
+    "src.model package manifest (BUG-04C, METH-04)."
+)
+_validate_parser.add_argument(
+    "--legacy-columns",
+    dest="legacy_columns",
+    action="store_true",
+    default=False,
+    help="Emit legacy result column names ('ORF name', 'Protein sequence', "
+    "'Genome Coordinates') alongside canonical v2 columns (Contract 1)."
+)
 
 # ============
 # TESTING MODE

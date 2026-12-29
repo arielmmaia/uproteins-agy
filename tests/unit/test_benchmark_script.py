@@ -191,6 +191,9 @@ def test_benchmark_computes_live_mtb_metrics():
     assert sf["code_selected_feature_count"] == 17
     assert sf["code_and_model_feature_count_match"] is True
     assert sf["after_capital_Decoy_filter_rows"] == 113346
+    assert sf["phase3_cleaned_target_rows"] == 56666
+    assert sf["phase3_remaining_decoy_labels"] == 0
+    assert sf["phase3_remaining_decoy_proteins"] == 0
     assert sf["batch_1_positives_in_first_1"] == 0
     assert sf["batch_100_positives_in_first_100"] == 7
     assert sf["batch_2000_positives_in_first_100"] == 3

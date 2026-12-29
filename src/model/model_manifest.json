@@ -5,7 +5,7 @@
   "sklearn_version": "0.24.2",
   "scaling_mode": "legacy_uncalibrated_deprecated",
   "deprecated": true,
-  "deprecation_warning": "Legacy src/model/model.pkl was trained on [0, 1] MinMax-scaled features with scikit-learn 0.24.2 without persisting the training MinMaxScaler bounds. Inference against this artifact uses uncalibrated per-batch scaling and is NOT batch-invariant. Supply a labeled training dataset to retrain a 'pipeline_minmax' or 'unscaled_raw' model with an updated manifest (METH-04).",
+  "deprecation_warning": "scaling_mode='legacy_uncalibrated_deprecated' (METH-04): Legacy src/model/model.pkl was trained on [0, 1] MinMax-scaled features with scikit-learn 0.24.2 without persisting the training MinMaxScaler bounds. Inference against this artifact uses uncalibrated per-batch scaling and is NOT batch-invariant. Supply a labeled training dataset to retrain a 'pipeline_minmax' or 'unscaled_raw' model with an updated manifest.",
   "feature_names": [
     "ExpMass",
     "CalcMass",

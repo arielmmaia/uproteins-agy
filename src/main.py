@@ -210,6 +210,16 @@ def run_workflow(
         summ = ResultsSummarizer(args.transcriptome)
         summ.get_results()
         summ.save()
+        manifest.record_stage(
+            mode="validate",
+            cli_args=vars(args),
+            active_policies={
+                "legacy_columns": bool(getattr(args, "legacy_columns", False)),
+                "model_scaling_mode": validation.model_scaling_mode,
+                "model_deprecated": validation.model_deprecated,
+            },
+            model_manifest_sha256=validation.model_manifest_sha256,
+        )
 
     elif mode == 'metrics':
         from src.metrics import Metrics

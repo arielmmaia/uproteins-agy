@@ -306,7 +306,11 @@ class FeatureFishing:
         if matched_rows:
             self.dataWithFeatures = pd.DataFrame(matched_rows).reset_index(drop=True)
         else:
-            self.dataWithFeatures = pd.DataFrame(columns=columns or [])
+            if columns is None:
+                from ..model import CANONICAL_17_FEATURES
+
+                columns = ["SpecId", "Label", "ScanNr", *CANONICAL_17_FEATURES, "Peptide", "Proteins"]
+            self.dataWithFeatures = pd.DataFrame(columns=columns)
         return self
 
     def save_table(self, output: str | pathlib.Path):

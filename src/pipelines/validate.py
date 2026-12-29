@@ -17,77 +17,127 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
-import os
-import sys
+from __future__ import annotations
 
-from ..forest import ProteinFixer, PreFiltering, FeatureFishing, SpectralForest, SpectrumMiner
+import pathlib
+
+from ..forest import (
+    FeatureFishing,
+    PreFiltering,
+    ProteinFixer,
+    SpectralForest,
+    SpectrumMiner,
+)
 from ..postprocess import ResultsWrapper
 
 
-class ValidatePipeline(object):
-    def __init__(self, args, testing=False):
+class ValidatePipeline:
+    """Unified Spectrum Forest validation pipeline preserving Contract 1 & 4 guarantees."""
+
+    def __init__(self, args, testing: bool = False):
         self.args = args
-        self.pypath = sys.path[0]
         self.testing = testing
+        self.manifest_path = getattr(args, "model_manifest", None)
+        self.legacy_columns = bool(getattr(args, "legacy_columns", False))
+        self.model_manifest_sha256: str | None = None
+        self.model_scaling_mode: str | None = None
+        self.model_deprecated: bool | None = None
+
+    @staticmethod
+    def _default_catalog_path(filetype: str) -> pathlib.Path | None:
+        name = "orf_catalog.sqlite" if filetype == "genome" else "transcriptome_orf_catalog.sqlite"
+        candidate = pathlib.Path(name)
+        return candidate if candidate.is_file() else None
+
+    @staticmethod
+    def _load_string_dict(filetype: str) -> dict | None:
+        if filetype == "transcriptome" and pathlib.Path("assembled.gtf").is_file():
+            from ..sequtils.locus import StringTieGFF
+
+            return StringTieGFF("assembled.gtf").get_dict()
+        return None
+
+    def _filter_pin(self, folder: str, filetype: str) -> pathlib.Path:
+        """Fix PIN files into for_predicting/ and exact-filter targets into for_predicting/filtered/ (BUG-05)."""
+        perc_dir = pathlib.Path(folder) / "Percolator"
+        for_pred_dir = perc_dir / "for_predicting"
+        filtered_dir = for_pred_dir / "filtered"
+        for_pred_dir.mkdir(parents=True, exist_ok=True)
+        filtered_dir.mkdir(parents=True, exist_ok=True)
+
+        pin_fixer = ProteinFixer(pin_folder=str(perc_dir))
+        pin_fixer.fix_files(outdir=str(perc_dir))
+
+        prefiltering = PreFiltering(
+            pin_folder=f"{folder}/Percolator/for_predicting",
+            results_04=f"{folder}/post_perc/{filetype}_results_04.txt",
+            testing=self.testing,
+        )
+        prefiltering.filter_proteins()
+        prefiltering.filter_pin_files(str(filtered_dir))
+        return filtered_dir
+
+    def _validate(self, folder: str, filetype: str) -> pathlib.Path:
+        """Extract 1-target-row features, run manifest-verified SpectralForest, mine HC+LC ORF
+        spectra, and emit unified catalog-backed ResultsWrapper output (BUG-04/06/20B2)."""
+        filtered_dir = pathlib.Path(folder) / "Percolator" / "for_predicting" / "filtered"
+        results_04 = f"{folder}/post_perc/{filetype}_results_04.txt"
+        features_path = f"{folder}/Percolator/for_predicting/{filetype}_results_with_features.txt"
+
+        fishing = FeatureFishing(
+            results=results_04,
+            pin_folder=str(filtered_dir),
+            testing=self.testing,
+        )
+        fishing.add_features()
+        fishing.save_table(features_path)
+
+        sf = SpectralForest(
+            results=features_path,
+            manifest_path=self.manifest_path,
+        )
+        self.model_manifest_sha256 = sf.manifest_sha256
+        self.model_scaling_mode = sf.scaling_mode
+        self.model_deprecated = sf.is_deprecated
+        sf.predict()
+
+        predicted_path = pathlib.Path(folder) / "predicted" / f"{filetype}_predicted.txt"
+        sf.save(predicted_path)
+
+        hc_spectra_path = pathlib.Path(folder) / "post_perc" / f"{filetype}_hc_spectra.txt"
+        validated_spectra_path = pathlib.Path(folder) / "post_perc" / f"{filetype}_validated_spectra.txt"
+
+        mining = SpectrumMiner(
+            predicted=predicted_path,
+            results=results_04,
+            testing=self.testing,
+        )
+        mining.filter_results(hc_spectra_path)
+        mining.add_lc_spectra_for_hc_orf(
+            filetype=filetype,
+            folder=folder,
+            hc_path=hc_spectra_path,
+            results_04_path=results_04,
+            output=validated_spectra_path,
+        )
+
+        wrapper = ResultsWrapper(
+            df=str(validated_spectra_path),
+            folder=folder,
+            filetype=filetype,
+            catalog_path=self._default_catalog_path(filetype),
+            legacy_columns=self.legacy_columns,
+            string_dict=self._load_string_dict(filetype),
+        )
+        wrapper.reformat(pre_validation=False)
+        return pathlib.Path(folder) / "Results" / f"{filetype}_post_validation_results.txt"
 
     def validate_genome(self):
-        if not os.path.exists("Genome/Percolator/for_predicting"):
-            os.mkdir('Genome/Percolator/for_predicting')
-
-        genome_pin = ProteinFixer(pin_folder='Genome/Percolator')
-        genome_pin.fix_files(outdir='Genome/Percolator')
-        genome_prefiltering = PreFiltering(pin_folder='Genome/Percolator',
-                                           results_04='Genome/post_perc/genome_results_04.txt', testing=self.testing)
-        genome_prefiltering.filter_proteins()
-        genome_prefiltering.filter_pin_files('Genome/Percolator/for_predicting')
-        genome_fishing = FeatureFishing(results='Genome/post_perc/genome_results_04.txt',
-                                        pin_folder='Genome/Percolator/for_predicting',
-                                        testing=self.testing)
-        genome_fishing.add_features()
-        genome_fishing.save_table('Genome/Percolator/for_predicting/genome_results_with_features.txt')
-
-        genome_sf = SpectralForest(model_pickle=f'{self.pypath}/src/model/model.pkl',
-                                   results='Genome/Percolator/for_predicting/genome_results_with_features.txt')
-        genome_sf.predict()
-        if not os.path.exists('Genome/predicted'):
-            os.system('mkdir Genome/predicted')
-        genome_sf.save('Genome/predicted/genome_predicted.txt')
-        genome_mining = SpectrumMiner(predicted='Genome/predicted/genome_predicted.txt',
-                                      results='Genome/post_perc/genome_results_04.txt', testing=self.testing)
-        genome_mining.filter_results('Genome/post_perc/genome_results_05.txt')
-        genome_mining.add_lc_spectra_for_hc_orf(filetype='genome', folder='Genome')
-        genome_results = ResultsWrapper(df='Genome/post_perc/genome_results_05.txt', folder='Genome', filetype='genome')
-        genome_results.reformat(pre_validation=False)
+        self._filter_pin(folder="Genome", filetype="genome")
+        return self._validate(folder="Genome", filetype="genome")
 
     def validate_transcriptome(self):
-        if self.args.transcriptome:
-            if not os.path.exists('Transcriptome/Percolator/for_predicting'):
-                os.system('mkdir Transcriptome/Percolator/for_predicting')
-            transcriptome_pin = ProteinFixer(pin_folder='Transcriptome/Percolator')
-            transcriptome_pin.fix_files(outdir='Transcriptome/Percolator')
-            transcriptome_prefiltering = PreFiltering(pin_folder='Transcriptome/Percolator',
-                                                      results_04='Transcriptome/post_perc/transcriptome_results_04.txt',
-                                                      testing=self.testing)
-            transcriptome_prefiltering.filter_proteins()
-
-            transcriptome_prefiltering.filter_pin_files('Transcriptome/Percolator/for_predicting')
-            transcriptome_fishing = FeatureFishing(results='Transcriptome/post_perc/transcriptome_results_04.txt',
-                                                   pin_folder='Transcriptome/Percolator/for_predicting', testing=self.testing)
-            transcriptome_fishing.add_features()
-            transcriptome_fishing.save_table(
-                'Transcriptome/Percolator/for_predicting/transcriptome_results_with_features.txt')
-
-            transcriptome_sf = SpectralForest(model_pickle=f'{self.pypath}/src/model/model.pkl',
-                                              results='Transcriptome/Percolator/for_predicting/transcriptome_results_with_features.txt')
-            transcriptome_sf.predict()
-            if not os.path.exists('Transcriptome/predicted'):
-                os.system('mkdir Transcriptome/predicted')
-            transcriptome_sf.save('Transcriptome/predicted/transcriptome_predicted.txt')
-            transcriptome_mining = SpectrumMiner(predicted='Transcriptome/predicted/transcriptome_predicted.txt',
-                                                 results='Transcriptome/post_perc/transcriptome_results_04.txt',
-                                                 testing=self.testing)
-            transcriptome_mining.filter_results('Transcriptome/post_perc/transcriptome_results_05.txt')
-            transcriptome_mining.add_lc_spectra_for_hc_orf(filetype='transcriptome', folder='Transcriptome')
-            transcriptome_results = ResultsWrapper(df='Transcriptome/post_perc/transcriptome_results_05.txt',
-                                                   folder='Transcriptome', filetype='transcriptome')
-            transcriptome_results.reformat(pre_validation=False)
+        if getattr(self.args, "transcriptome", False):
+            self._filter_pin(folder="Transcriptome", filetype="transcriptome")
+            return self._validate(folder="Transcriptome", filetype="transcriptome")
+        return None

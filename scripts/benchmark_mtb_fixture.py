@@ -750,12 +750,22 @@ def run_benchmark(loader: FixtureLoader, run_ml: bool = True, run_meth09: bool =
                 batch_preds[f"batch_{n}_positives_in_first_{min(n, 100)}"] = int(
                     model.predict(X[: min(n, 100)]).sum()
                 )
+            if str(REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPO_ROOT))
+            from src.forest.preforest import filter_target_pin_df
+
+            cleaned_pin = filter_target_pin_df(df)
             report["spectral_forest_baseline"] = {
                 "n_features_in": int(model.n_features_in_),
                 "code_selected_feature_count": len(feat_cols),
                 "code_and_model_feature_count_match": len(feat_cols) == int(model.n_features_in_),
                 "feature_cols": feat_cols,
                 "after_capital_Decoy_filter_rows": int((df["Proteins"].str.contains("Decoy") == False).sum()),
+                "phase3_cleaned_target_rows": len(cleaned_pin),
+                "phase3_remaining_decoy_labels": int((cleaned_pin["Label"] != 1).sum()),
+                "phase3_remaining_decoy_proteins": int(
+                    cleaned_pin["Proteins"].astype(str).str.lower().str.contains("decoy_").sum()
+                ),
                 **batch_preds,
             }
         except ImportError as exc:

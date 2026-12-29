@@ -86,13 +86,18 @@ class SpectralForest:
         verify_model_artifact(self.manifest, self.model_path, model=self.model)
 
         if self.scaling_mode == "legacy_uncalibrated_deprecated":
-            msg = str(
+            raw_msg = str(
                 self.manifest.get("deprecation_warning")
                 or (
                     "SpectralForest is running in scaling_mode='legacy_uncalibrated_deprecated' "
                     "(METH-04): legacy model.pkl lacks persisted training MinMaxScaler bounds, "
                     "so per-batch scaling is uncalibrated and NOT batch-invariant."
                 )
+            )
+            msg = (
+                raw_msg
+                if "legacy_uncalibrated_deprecated" in raw_msg
+                else f"scaling_mode='legacy_uncalibrated_deprecated': {raw_msg}"
             )
             logger.warning(msg)
             warnings.warn(msg, UserWarning, stacklevel=2)
