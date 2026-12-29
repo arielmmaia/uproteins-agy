@@ -31,7 +31,14 @@ test = [
 ]
 
 [tool.poetry]
-package-mode = false
+packages = [
+    { include = "src" },
+]
+include = [
+    { path = "src/model/model_manifest.json", format = ["sdist", "wheel"] },
+    { path = "src/model/model.pkl", format = ["sdist", "wheel"] },
+    { path = "seqlib/contaminants.txt", format = ["sdist", "wheel"] },
+]
 
 [tool.pytest.ini_options]
 testpaths = [ "tests" ]
