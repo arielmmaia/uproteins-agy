@@ -40,38 +40,204 @@ def _make_altcodons_from_seq(
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-09A1 (Phase 2): filter_alternatives ignores priorities and sort_by_shine lets noise DeltaG override ATG")
 def test_priority_comparator_policies(tmp_path: pathlib.Path):
-    """BUG-09A1: Noise freeEnergy (-0.2 > -3.4535) on a non-ATG start must NEVER
-    override a canonical ATG start, and filter_alternatives must honor priorities."""
+    """BUG-09A1 + METH-09: Noise freeEnergy (-0.2 > -3.4535) on a non-ATG start must NEVER
+    override a canonical ATG start under ANY policy; all three --start-priority policies must
+    follow Contract 3 Step B deterministically; and filter_alternatives must honor priorities."""
     ac = _make_altcodons_from_seq(tmp_path, "ATG" + "AAA" * 12 + "TAA", [{
         "Protein": "gORF__1_1-39_forward",
         "Genome Coordinates": "1-39",
         "ORF Sequence": "MKKKKKKKKKKKK",
         "Fixed Peptides": "KKKKKKKKKK",
     }])
-    atg_orf = ORF(name="atg_orf", start=1, end=39, strand="forward", seq="MKKKKKKKKKKKK", start_codon="ATG")
-    atg_orf.freeEnergy = -0.1  # no valid RBS
-    ctg_orf = ORF(name="ctg_orf", start=10, end=39, strand="forward", seq="MKKKKKKKKK", start_codon="CTG")
-    ctg_orf.freeEnergy = -0.2  # still no valid RBS (above -3.4535 threshold!)
-    ac.alternatives = {"39": ORFCollection().add_orfs([atg_orf, ctg_orf])}
-    ac.sort_by_shine()
+    atg_long = ORF(name="atg_long", start=1, end=39, strand="forward", seq="MKKKKKKKKKKKK", start_codon="ATG")
+    atg_long.freeEnergy = -0.1  # no valid RBS (>= -3.4535)
+    ctg_noise = ORF(name="ctg_noise", start=10, end=39, strand="forward", seq="MKKKKKKKKK", start_codon="CTG")
+    ctg_noise.freeEnergy = -0.2  # still noise (above -3.4535 threshold!)
+    for policy in ("published_atg_len_only", "proposed_atg_rbs_len", "rbs_overrides_atg"):
+        ac.alternatives = {"chr1:+:39": ORFCollection().add_orfs([atg_long, ctg_noise])}
+        ac.sort_by_shine(policy=policy)
+        winner = ac.alternatives["chr1:+:39"].orfs[0]
+        assert winner.name == "atg_long", f"Noise DeltaG on CTG overrode ATG under {policy}: {winner.name}"
 
-    winner = ac.alternatives["39"].orfs[0]
-    assert winner.name == "atg_orf", f"Noise DeltaG on CTG overrode ATG: {winner.name}"
+    # Verify policy differentiation with real RBS (< -3.4535)
+    atg_short_rbs = ORF(name="atg_short_rbs", start=7, end=39, strand="forward", seq="MKKKKKKKKKK", start_codon="ATG")
+    atg_short_rbs.freeEnergy = -7.0  # valid moderate RBS
+    gtg_strong_rbs = ORF(name="gtg_strong_rbs", start=13, end=39, strand="forward", seq="MKKKKKKKK", start_codon="GTG")
+    gtg_strong_rbs.freeEnergy = -9.5  # valid strong RBS
+
+    ac.alternatives = {"chr1:+:39": ORFCollection().add_orfs([gtg_strong_rbs, atg_short_rbs, atg_long])}
+    ac.sort_by_shine(policy="published_atg_len_only")
+    assert ac.alternatives["chr1:+:39"].orfs[0].name == "atg_long"
+
+    ac.alternatives = {"chr1:+:39": ORFCollection().add_orfs([gtg_strong_rbs, atg_short_rbs, atg_long])}
+    ac.sort_by_shine(policy="proposed_atg_rbs_len")
+    assert ac.alternatives["chr1:+:39"].orfs[0].name == "atg_short_rbs"
+
+    ac.alternatives = {"chr1:+:39": ORFCollection().add_orfs([gtg_strong_rbs, atg_short_rbs, atg_long])}
+    ac.sort_by_shine(policy="rbs_overrides_atg")
+    assert ac.alternatives["chr1:+:39"].orfs[0].name == "gtg_strong_rbs"
+
     assert "priorities" in inspect.getsource(ExtendedInformation.filter_alternatives)
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-09A2 (Phase 2): Contract 3 Step A fail-closed peptide admissibility not yet implemented")
-def test_step_a_fail_closed_admissibility():
-    """BUG-09A2 / Contract 3 Step A: Verify canonical normalize_peptide(), repeated
-    peptides, reverse-strand coord mapping, Case 2 multi-init conflict, Case 3
-    dual-start emit_both_proteoforms, and zero-match quarantine exist in altorf."""
+def test_step_a_fail_closed_admissibility(tmp_path: pathlib.Path):
+    """BUG-09A2 (core Step A active by default) + METH-09 conflict policies:
+    Verify normalize_peptide(), Case 1 standard upstream containment, repeated peptides
+    on minus strand, Case 2 single-init GTG -> upstream ATG, Case 2 multi-init conflict,
+    Case 3 dual-start policies (prefer_full_cds_flag, prefer_highest_evidence,
+    emit_both_proteoforms with ExtendedInformation & SummaryRecord), and zero-match quarantine."""
+    from src.schema import ORFRecord, PeptideHit
     from src.sequtils.orflib import altorf
 
-    assert hasattr(altorf, "normalize_peptide"), "normalize_peptide not yet implemented in altorf"
-    assert hasattr(altorf, "partition_admissible_candidates"), "Step A partitioner not yet implemented"
+    assert altorf.normalize_peptide("R.AAVC+57.021DIC[UNIMOD:4]GK.G") == "AAVCDICGK"
+    assert altorf.normalize_peptide("-.MPEPTIDEK.-") == "MPEPTIDEK"
+
+    # 1. Case 1 (BUG-09A2 core): Downstream ATG with strong RBS cannot chop off upstream standard peptide
+    c_up_gtg = ORFRecord(
+        orf_id="up_gtg", source_db="genome", contig="chr1", strand="+",
+        genome_start=1, genome_end=60, genome_stop_coord=61, length_nt=60,
+        start_codon="GTG", aa_seq="MUPSTREAMPEPMDOWNSTREAMK",
+    )
+    c_dn_atg = ORFRecord(
+        orf_id="dn_atg", source_db="genome", contig="chr1", strand="+",
+        genome_start=37, genome_end=60, genome_stop_coord=61, length_nt=24,
+        start_codon="ATG", aa_seq="MDOWNSTREAMK",
+    )
+    p_up = PeptideHit("UPSTREAMPEP", ["UPSTREAMPEP"], 2, True, 0.001, 0.002)
+    sel_case1 = altorf.select_locus_proteoforms(
+        "chr1:+:61",
+        candidates=[c_up_gtg, c_dn_atg],
+        locus_peptides=[p_up],
+        free_energies={"up_gtg": -1.0, "dn_atg": -10.0},
+        start_priority="rbs_overrides_atg",
+    )
+    assert sel_case1.primary is not None and sel_case1.primary.orf_id == "up_gtg"
+    assert sel_case1.result.dual_conflict is False and sel_case1.result.quarantined is False
+
+    # 2. Repeated peptide on '-' strand: most_permissive_required_5prime_coord uses 3'-most occurrence
+    # Minus-strand longest ORF: genome_start=100, genome_end=159 (stop=99, length=60 nt = 20 aa)
+    # AA sequence 'MPEPKAAAAAMPEPKAAAAA' has 'PEPK' at idx 1 (159-3=156) and idx 11 (159-33=126)
+    minus_long = ORFRecord(
+        orf_id="m_long", source_db="genome", contig="chr1", strand="-",
+        genome_start=100, genome_end=159, genome_stop_coord=99, length_nt=60,
+        start_codon="ATG", aa_seq="MPEPKAAAAAMPEPKAAAAA",
+    )
+    minus_mid = ORFRecord(
+        orf_id="m_mid", source_db="genome", contig="chr1", strand="-",
+        genome_start=100, genome_end=129, genome_stop_coord=99, length_nt=30,
+        start_codon="ATG", aa_seq="MPEPKAAAAA",
+    )
+    minus_short = ORFRecord(
+        orf_id="m_short", source_db="genome", contig="chr1", strand="-",
+        genome_start=100, genome_end=114, genome_stop_coord=99, length_nt=15,
+        start_codon="ATG", aa_seq="MAAAA",
+    )
+    p_rep = PeptideHit("PEPK", ["PEPK"], 1, True, 0.005, 0.01)
+    res_rep = altorf.partition_admissible_candidates([minus_long, minus_mid, minus_short], [p_rep])
+    assert p_rep.most_permissive_required_5prime_coord == 126
+    assert {c.orf_id for c in res_rep.admissible} == {"m_long", "m_mid"}
+
+    # 3. Case 2 single-init (BUG-09A2 core): GTG initiator-M peptide excludes upstream ATG (where GTG->V)
+    c_atg = ORFRecord(
+        orf_id="up_atg", source_db="genome", contig="chr1", strand="+",
+        genome_start=4, genome_end=48, genome_stop_coord=49, length_nt=45,
+        start_codon="ATG", aa_seq="MAAAVKKKKKKKKKK",
+    )
+    c_gtg = ORFRecord(
+        orf_id="dn_gtg", source_db="genome", contig="chr1", strand="+",
+        genome_start=16, genome_end=48, genome_stop_coord=49, length_nt=33,
+        start_codon="GTG", aa_seq="MKKKKKKKKKK",
+    )
+    p_init_gtg = PeptideHit("MKKKKKKKKKK", ["-.MKKKKKKKKKK.K"], 3, True, 0.0005, 0.001)
+    res_c2_single = altorf.partition_admissible_candidates([c_atg, c_gtg], [p_init_gtg])
+    assert [c.orf_id for c in res_c2_single.admissible] == ["dn_gtg"]
+    assert res_c2_single.dual_conflict is False and res_c2_single.adm_conflict is False
+
+    # 4. Case 2 multi-init conflict (METH-09): two downstream near-cognate starts supported
+    c_ttg = ORFRecord(
+        orf_id="dn_ttg", source_db="genome", contig="chr1", strand="+",
+        genome_start=25, genome_end=48, genome_stop_coord=49, length_nt=24,
+        start_codon="TTG", aa_seq="MKKKKKKK",
+    )
+    p_init_ttg = PeptideHit("MKKKKKKK", ["MKKKKKKK"], 1, True, 0.008, 0.02)
+    sel_c2_multi = altorf.select_locus_proteoforms(
+        "chr1:+:49",
+        candidates=[c_atg, c_gtg, c_ttg],
+        locus_peptides=[p_init_gtg, p_init_ttg],
+        dual_start_policy="emit_both_proteoforms",
+    )
+    assert sel_c2_multi.primary is not None and sel_c2_multi.primary.orf_id == "dn_gtg"
+    assert sel_c2_multi.result.dual_conflict is True and sel_c2_multi.result.adm_conflict is True
+    assert [r.orf_id for r in sel_c2_multi.emitted] == ["dn_gtg", "dn_ttg"]
+    summary_c2 = altorf.summarize_selections("genome", [sel_c2_multi])
+    assert summary_c2.unique_loci_count == 1
+    assert summary_c2.proteoform_count == 2
+    assert summary_c2.dual_start_conflict_loci == 1
+
+    # 5. Case 3 dual-start conflict (METH-09): upstream standard peptide + downstream GTG initiator-M
+    p_up_std = PeptideHit("MAAAVKK", ["MAAAVKK"], 1, True, 0.005, 0.01)
+    # 5a. prefer_full_cds_flag (provisional default)
+    sel_full = altorf.select_locus_proteoforms(
+        "chr1:+:49", [c_atg, c_gtg], [p_up_std, p_init_gtg], dual_start_policy="prefer_full_cds_flag"
+    )
+    assert sel_full.primary is not None and sel_full.primary.orf_id == "up_atg"
+    assert [r.orf_id for r in sel_full.emitted] == ["up_atg"]
+    assert [r.orf_id for r in sel_full.aux] == ["dn_gtg"]
+    assert sel_full.result.dual_conflict is True
+
+    # 5b. prefer_highest_evidence (p_init_gtg has better q-value 0.0005 < 0.005)
+    sel_ev = altorf.select_locus_proteoforms(
+        "chr1:+:49", [c_atg, c_gtg], [p_up_std, p_init_gtg], dual_start_policy="prefer_highest_evidence"
+    )
+    assert sel_ev.primary is not None and sel_ev.primary.orf_id == "dn_gtg"
+    assert [r.orf_id for r in sel_ev.emitted] == ["dn_gtg"]
+    assert [r.orf_id for r in sel_ev.aux] == ["up_atg"]
+
+    # 5c. emit_both_proteoforms end-to-end through AltCodons -> ExtendedInformation + conflict TSVs
+    seq = "CCC" + "ATG" + "GCT" * 3 + "GTG" + "AAA" * 10 + "TAA"
+    df_dual = [
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 10,
+            "Protein": "gORF_chr1_1_16-48_forward", "Genome Coordinates": "16-48",
+            "ORF Sequence": "MKKKKKKKKKK", "Peptide": "-.MKKKKKKKKKK.K",
+            "q-value": 0.0005, "posterior_error_prob": 0.001,
+        },
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 11,
+            "Protein": "gORF_chr1_1_16-48_forward", "Genome Coordinates": "16-48",
+            "ORF Sequence": "MKKKKKKKKKK", "Peptide": "-.MAAAVKK.K",
+            "q-value": 0.005, "posterior_error_prob": 0.01,
+        },
+    ]
+    ac_both = _make_altcodons_from_seq(tmp_path, seq, df_dual)
+    ac_both.extend_orfs()
+    diag_dir = tmp_path / "diag_both"
+    ac_both.select_start_codons(dual_start_policy="emit_both_proteoforms", diagnostics_dir=diag_dir)
+    assert (diag_dir / "dual_start_conflicts.tsv").is_file()
+    assert ac_both.summary_record.unique_loci_count == 1
+    assert ac_both.summary_record.proteoform_count == 2
+    ext = ExtendedInformation(alternatives=ac_both.alternatives, results=ac_both.df)
+    ext.extract_spectra()
+    assert len(set(ext.results["Extended ORF"])) == 2
+    assert ext.results["dual_start_conflict"].all()
+
+    # 6. Zero-match quarantine (METH-09): locus with unmatched peptide quarantined, never guessed
+    df_unmatched = [{
+        "SpecFile": "run1.mzML", "ScanNum": 99,
+        "Protein": "gORF_chr1_1_16-48_forward", "Genome Coordinates": "16-48",
+        "ORF Sequence": "MKKKKKKKKKK", "Peptide": "ZZZZZZZ",
+        "q-value": 0.001, "posterior_error_prob": 0.001,
+    }]
+    ac_q = _make_altcodons_from_seq(tmp_path / "qtest", seq, df_unmatched) if (tmp_path / "qtest").mkdir() or True else None
+    ac_q.extend_orfs()
+    q_diag = tmp_path / "qtest" / "diag"
+    ac_q.select_start_codons(diagnostics_dir=q_diag)
+    assert len(ac_q.alternatives) == 0
+    assert "chr1:+:48" in ac_q.quarantined_loci
+    assert (q_diag / "quarantined_unmatched_loci.tsv").is_file()
+    assert (q_diag / "unmatched_locus_peptides.tsv").is_file()
 
 
 @pytest.mark.unit

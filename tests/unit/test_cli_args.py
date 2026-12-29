@@ -89,6 +89,8 @@ def test_phase1_provisional_defaults_and_fdr_groups(tmp_path: pathlib.Path, tmp_
     assert pms_args.fdr_group is None
     assert pms_args.protein_fdr is None
     assert pms_args.legacy_columns is False
+    assert pms_args.start_priority == "published_atg_len_only"
+    assert pms_args.dual_start_policy == "prefer_full_cds_flag"
     assert isinstance(pms_args.pep, float) and pms_args.pep == 1.0
 
     grp_file = tmp_path / "groups.tsv"

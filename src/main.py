@@ -196,6 +196,8 @@ def run_workflow(
                 "pep": float(args.pep),
                 "protein_fdr": protein_fdr,
                 "legacy_columns": bool(getattr(args, "legacy_columns", False)),
+                "start_priority": getattr(args, "start_priority", "published_atg_len_only"),
+                "dual_start_policy": getattr(args, "dual_start_policy", "prefer_full_cds_flag"),
             },
             fdr_diagnostics=fdr_diag,
         )

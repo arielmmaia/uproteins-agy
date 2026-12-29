@@ -24,11 +24,39 @@ import re
 import pandas as pd
 from Bio import SeqIO
 
-from ...schema import ORFCatalog, normalize_peptide as _schema_normalize_peptide
+from ...schema import (
+    ORFCatalog,
+    ORFRecord,
+    PeptideHit,
+    compute_genome_stop_coord,
+    normalize_peptide,
+    normalize_strand,
+)
 from . import ORF, ORFCollection
 from ..conversion import Translator
-from ..locus import StringTieGFF, parse_transcript_orf_id
+from ..locus import StringTieGFF, parse_transcript_orf_id, project_transcript_to_genome
 from ..transcriptomics import TranscriptExtractor
+from .start_priority import (
+    DUAL_START_POLICIES,
+    PROVISIONAL_DUAL_START_POLICY,
+    PROVISIONAL_START_PRIORITY,
+    RBS_THRESHOLD,
+    START_PRIORITY_POLICIES,
+    AdmissibilityResult,
+    DualStartPolicy,
+    LocusSelection,
+    StartPriorityPolicy,
+    aa_idx_to_5prime_genome_coord,
+    all_aa_occurrences,
+    evidence_rank_key,
+    partition_admissible_candidates,
+    rank_candidates,
+    resolve_init_tier,
+    select_locus_proteoforms,
+    start_priority_sort_key,
+    summarize_selections,
+    write_conflict_diagnostics,
+)
 
 _ORF_COORD_SUFFIX_RE = re.compile(r"_\d+-\d+(?:_(?:forward|reverse|[+-])?)?$")
 _DNA_ALPHABET = frozenset("ATGCNatgcn")
@@ -50,12 +78,21 @@ class AltCodons(object):
         stops=None,
         proteome=None,
         catalog_path=None,
+        start_priority: StartPriorityPolicy = PROVISIONAL_START_PRIORITY,
+        dual_start_policy: DualStartPolicy = PROVISIONAL_DUAL_START_POLICY,
     ):
         """Identify, extend, and rank alternative start codons sharing a stop codon."""
+        if start_priority not in START_PRIORITY_POLICIES:
+            raise ValueError(f"Unsupported start_priority {start_priority!r}")
+        if dual_start_policy not in DUAL_START_POLICIES:
+            raise ValueError(f"Unsupported dual_start_policy {dual_start_policy!r}")
+
         self.subset = subset
         self.testing = testing
         self.starts = [str(c).upper() for c in (starts if starts is not None else _DEFAULT_STARTS)]
         self.stops = [str(c).upper() for c in (stops if stops is not None else _DEFAULT_STOPS)]
+        self.start_priority: StartPriorityPolicy = start_priority
+        self.dual_start_policy: DualStartPolicy = dual_start_policy
         self.tORFs = self.__check_transcriptome(transcriptome_gff, assembly)
         self.maxsize = int(maxsize) if maxsize is not None else 300
         self.proteome_seqs = self._load_proteome_seqs(proteome)
@@ -73,7 +110,12 @@ class AltCodons(object):
         self.__genome_records = list(SeqIO.parse(genome, 'fasta'))
         self.genome_seqs = {str(record.id): str(record.seq).upper() for record in self.__genome_records}
         self.genome_seq = list(self.genome_seqs.values())
+        self._row_locus_keys: list[str] = []
         self.locus_peptides: dict[str, list[str]] = {}
+        self.locus_peptide_hits: dict[str, list[PeptideHit]] = {}
+        self.locus_selections: list[LocusSelection] = []
+        self.quarantined_loci: dict[str, LocusSelection] = {}
+        self.summary_record = None
 
         self.alternatives = self.__fetch_orfs()
         self.alternatives = self.__extract_peptides()
@@ -170,8 +212,8 @@ class AltCodons(object):
         clean = str(entry).strip()
         if clean in self.catalog_index:
             rec = self.catalog_index[clean]
-            if rec.transcript_start is not None and rec.transcript_end is not None:
-                return int(rec.transcript_start), int(rec.transcript_end)
+            if rec.tx_start is not None and rec.tx_end is not None:
+                return int(rec.tx_start), int(rec.tx_end)
         _, start, end = parse_transcript_orf_id(clean)
         if start is not None and end is not None:
             return int(start), int(end)
@@ -181,6 +223,7 @@ class AltCodons(object):
         """Group initial ORFs by canonical locus key: (contig, strand, stop) or (transcript, stop)."""
         alt_check: dict[str, set[int]] = {}
         alternatives: dict[str, ORFCollection] = {}
+        self._row_locus_keys = []
         for i in range(len(self.names)):
             if self.subset == "Genome":
                 name = str(self.names[i])
@@ -226,6 +269,7 @@ class AltCodons(object):
                 contig=contig_id,
                 strand=strand,
             )
+            self._row_locus_keys.append(identifier)
             if identifier not in alt_check:
                 alt_check[identifier] = set()
             if identifier not in alternatives:
@@ -242,6 +286,81 @@ class AltCodons(object):
             strand_sign = "-" if str(strand).lower() in ("reverse", "-") else "+"
             return f"{contig_part}:{strand_sign}:{int(orf_end)}"
         return f"{transcript_name}:{int(orf_end)}"
+
+    def _ensure_protein_seq(self, alt: ORF) -> str:
+        if alt.proteinSequence is not None:
+            return str(alt.proteinSequence)
+        if alt.seq:
+            seq_str = str(alt.seq)
+            if set(seq_str).issubset(_DNA_ALPHABET) and len(seq_str) >= 3:
+                alt.proteinSequence = Translator(seq_str.upper()).translate()
+            else:
+                alt.proteinSequence = seq_str
+            return str(alt.proteinSequence)
+        return ""
+
+    def _orf_to_record(self, alt: ORF) -> ORFRecord:
+        aa_seq = self._ensure_protein_seq(alt)
+        lo = min(int(alt.start), int(alt.end))
+        hi = max(int(alt.start), int(alt.end))
+        length_nt = hi - lo + 1
+        start_codon = str(alt.start_codon or "ATG").upper()
+        parent_id = getattr(alt, "parent_orf_id", None)
+
+        if self.subset == "Transcriptome":
+            tx_name = getattr(alt, "transcriptName", None)
+            tx_rec = self.tORFs.get(tx_name) if (self.tORFs and tx_name) else None
+            if tx_rec is not None:
+                g_start, g_end = project_transcript_to_genome(
+                    tx_start=tx_rec.start,
+                    tx_end=tx_rec.end,
+                    tx_strand=tx_rec.strand,
+                    orf_start=lo,
+                    orf_end=hi,
+                )
+                strand = normalize_strand(tx_rec.strand)
+                contig = str(getattr(tx_rec, "chromosome", None) or tx_name)
+            else:
+                g_start, g_end = lo, hi
+                strand = "+"
+                contig = str(alt.chromosome or tx_name or "transcriptome")
+            return ORFRecord(
+                orf_id=str(alt.name),
+                source_db="transcriptome",
+                contig=contig,
+                strand=strand,
+                genome_start=g_start,
+                genome_end=g_end,
+                genome_stop_coord=compute_genome_stop_coord(g_start, g_end, strand),
+                length_nt=length_nt,
+                start_codon=start_codon,
+                aa_seq=aa_seq,
+                transcript_id=tx_name,
+                tx_start=lo,
+                tx_end=hi,
+                tx_stop_coord=hi + 1,
+                is_extended=parent_id is not None,
+                parent_orf_id=parent_id,
+                exceeds_maxsize=length_nt > self.maxsize,
+            )
+
+        strand = normalize_strand(alt.strand or "+")
+        contig = self._resolve_contig_id(alt) or "genome"
+        return ORFRecord(
+            orf_id=str(alt.name),
+            source_db="genome",
+            contig=contig,
+            strand=strand,
+            genome_start=lo,
+            genome_end=hi,
+            genome_stop_coord=compute_genome_stop_coord(lo, hi, strand),
+            length_nt=length_nt,
+            start_codon=start_codon,
+            aa_seq=aa_seq,
+            is_extended=parent_id is not None,
+            parent_orf_id=parent_id,
+            exceeds_maxsize=length_nt > self.maxsize,
+        )
 
     def sort_by_coordinates(self):
         """Sort alternative ORFs in each locus from most-upstream to most-downstream start."""
@@ -265,8 +384,8 @@ class AltCodons(object):
                 continue
             orfs.sort(
                 key=lambda o: (
-                    0 if o.start_codon == "ATG" else 1,
-                    -abs(int(o.end) - int(o.start)) - 1,
+                    0 if str(o.start_codon or "").upper() == "ATG" else 1,
+                    -(abs(int(o.end) - int(o.start)) + 1),
                     str(o.name),
                 )
             )
@@ -427,92 +546,208 @@ class AltCodons(object):
         new_alts.setdefault(identifier, []).append(orf)
         return new_alts
 
-    def sort_by_shine(self):
-        """Sort each locus by Shine-Dalgarno free energy without duplicates (BUG-09B) or None crash (BUG-09C)."""
+    def sort_by_shine(self, policy: StartPriorityPolicy | None = None):
+        """Rank candidates in each locus via Contract 3 Step B (BUG-09A1, BUG-09B, BUG-09C).
+
+        Noise freeEnergy (>= -3.4535) or None never overrides ATG or length under any policy,
+        and collection cardinality is strictly preserved (no duplicates).
+        """
+        active_policy = policy if policy is not None else self.start_priority
         alternatives = {}
         for stop, collection in self.alternatives.items():
             orfs = list(collection)
-            has_valid = any(o.freeEnergy is not None and o.freeEnergy < 0 for o in orfs)
-            if not has_valid:
-                col = ORFCollection()
-                col.add_orfs(orfs)
-                alternatives[stop] = col
-                continue
-            with_sd = [o for o in orfs if o.freeEnergy is not None and o.freeEnergy < 0]
-            without_sd = [o for o in orfs if o.freeEnergy is None or o.freeEnergy >= 0]
-            with_sd.sort(key=lambda o: float(o.freeEnergy))
+            orfs.sort(
+                key=lambda o: start_priority_sort_key(
+                    start_codon=o.start_codon,
+                    length_nt=abs(int(o.end) - int(o.start)) + 1,
+                    free_energy=o.freeEnergy,
+                    orf_id=str(o.name),
+                    policy=active_policy,
+                )
+            )
             col = ORFCollection()
-            col.add_orfs(with_sd + without_sd)
+            col.add_orfs(orfs)
+            if orfs:
+                col.set_priority(orfs[0])
             alternatives[stop] = col
         self.alternatives = alternatives
         return alternatives
 
     def __extract_peptides(self):
-        if "Peptide" in self.df.columns:
-            raw_peps = self.df["Peptide"].tolist()
-        elif "Fixed Peptides" in self.df.columns:
-            raw_peps = self.df["Fixed Peptides"].tolist()
-        else:
-            raw_peps = []
+        pep_col = "Peptide" if "Peptide" in self.df.columns else (
+            "Fixed Peptides" if "Fixed Peptides" in self.df.columns else None
+        )
+        qval_col = next(
+            (c for c in ("q-value", "PepQValue", "QValue") if c in self.df.columns),
+            None,
+        )
+        prob_col = next(
+            (c for c in ("posterior_error_prob", "PEP") if c in self.df.columns),
+            None,
+        )
 
-        fixed_peps: list[str] = []
-        for pep in raw_peps:
-            if pd.isna(pep) or not str(pep).strip():
-                continue
-            try:
-                fixed_peps.append(_schema_normalize_peptide(str(pep)))
-            except ValueError:
-                fixed = "".join(ch for ch in str(pep) if ch.isalpha()).upper()
-                if fixed:
-                    fixed_peps.append(fixed)
+        # Group PSM evidence strictly by row's canonical locus identifier
+        per_locus_raw: dict[str, dict[str, tuple[list[str], list[float], list[float]]]] = {}
+        pep_to_loci: dict[str, set[str]] = {}
+        if pep_col is not None:
+            raw_list = self.df[pep_col].tolist()
+            qval_list = self.df[qval_col].tolist() if qval_col is not None else [1.0] * len(raw_list)
+            prob_list = self.df[prob_col].tolist() if prob_col is not None else [1.0] * len(raw_list)
+            for row_idx, raw in enumerate(raw_list):
+                if row_idx >= len(self._row_locus_keys):
+                    break
+                if pd.isna(raw) or not str(raw).strip():
+                    continue
+                raw_str = str(raw).strip()
+                try:
+                    unmod = normalize_peptide(raw_str)
+                except ValueError:
+                    unmod = "".join(ch for ch in raw_str if ch.isalpha()).upper()
+                    if not unmod:
+                        continue
+                loc_key = self._row_locus_keys[row_idx]
+                bucket = per_locus_raw.setdefault(loc_key, {}).setdefault(unmod, ([], [], []))
+                bucket[0].append(raw_str)
+                bucket[1].append(qval_list[row_idx])
+                bucket[2].append(prob_list[row_idx])
+                pep_to_loci.setdefault(unmod, set()).add(loc_key)
 
         alts_with_peps: dict[str, ORFCollection] = {}
         for stop, collection in self.alternatives.items():
-            locus_seen: list[str] = []
+            hits: list[PeptideHit] = []
+            unmod_list: list[str] = []
+            for unmod, (raws, qvals, probs) in per_locus_raw.get(stop, {}).items():
+                is_unique = len(pep_to_loci.get(unmod, ())) == 1
+                hits.append(
+                    PeptideHit.from_psms(
+                        raw_peptides=raws,
+                        qvalues=qvals,
+                        peps=probs,
+                        is_locus_unique=is_unique,
+                    )
+                )
+                unmod_list.append(unmod)
+            self.locus_peptide_hits[stop] = hits
+            self.locus_peptides[stop] = unmod_list
+
+            col = ORFCollection()
             for alt in collection:
-                prot_seq = alt.proteinSequence if alt.proteinSequence is not None else (alt.seq or "")
-                for pep in fixed_peps:
-                    if pep in prot_seq:
-                        if pep not in alt.MSPeptides:
-                            alt.MSPeptides.append(pep)
-                        if pep not in locus_seen:
-                            locus_seen.append(pep)
-                alts_with_peps.setdefault(stop, ORFCollection()).add_orf(alt)
-            self.locus_peptides[stop] = locus_seen
+                prot_seq = self._ensure_protein_seq(alt)
+                alt.MSPeptides = [pep for pep in unmod_list if pep in prot_seq]
+                col.add_orf(alt)
+            alts_with_peps[stop] = col
         return alts_with_peps
 
-    def sort_by_peptides(self):
-        """Re-scan locus peptides on every candidate (including extensions) and sort by peptide support."""
-        pep_sorted = {}
+    def select_start_codons(
+        self,
+        start_priority: StartPriorityPolicy | None = None,
+        dual_start_policy: DualStartPolicy | None = None,
+        diagnostics_dir: str | pathlib.Path | None = None,
+    ) -> list[LocusSelection]:
+        """Run Contract 3 Step A (BUG-09A2 core ACTIVE BY DEFAULT) + Step B (METH-09 policy).
+
+        Reorders each surviving locus so Step A admissible candidates rank first according to
+        ``start_priority``, sets ``collection.priority`` and ``collection.emitted_priorities``,
+        quarantines zero-match loci out of ``self.alternatives``, and optionally writes conflict
+        and quarantine TSVs into ``diagnostics_dir``.
+        """
+        active_priority = start_priority if start_priority is not None else self.start_priority
+        active_dual = dual_start_policy if dual_start_policy is not None else self.dual_start_policy
+
+        selections: list[LocusSelection] = []
+        updated_alternatives: dict[str, ORFCollection] = {}
+        self.quarantined_loci = {}
+
         for stop, collection in self.alternatives.items():
+            orfs = list(collection)
+            if not orfs:
+                continue
+
+            # Re-scan locus peptides onto every candidate (including extended ORFs, BUG-09D)
             locus_peps = self.locus_peptides.get(stop, [])
-            orfs = []
-            for alt in collection:
-                if alt.proteinSequence is None and alt.seq:
-                    if set(str(alt.seq)).issubset(_DNA_ALPHABET) and len(str(alt.seq)) >= 3:
-                        alt.proteinSequence = Translator(str(alt.seq).upper()).translate()
-                    else:
-                        alt.proteinSequence = str(alt.seq)
-                prot_seq = alt.proteinSequence if alt.proteinSequence is not None else ""
-                # Ensure candidate has its own list and includes all matching locus peptides (BUG-09D)
+            for alt in orfs:
+                prot_seq = self._ensure_protein_seq(alt)
                 alt.MSPeptides = list(alt.MSPeptides)
                 for pep in locus_peps:
                     if pep in prot_seq and pep not in alt.MSPeptides:
                         alt.MSPeptides.append(pep)
                 alt.filter_peptides()
-                orfs.append(alt)
-            orfs.sort(key=lambda o: -len(o.MSPeptides))
+
+            records = [self._orf_to_record(alt) for alt in orfs]
+            orf_by_id = {str(alt.name): alt for alt in orfs}
+            fe_map = {str(alt.name): alt.freeEnergy for alt in orfs}
+            locus_hits = self.locus_peptide_hits.get(stop, [])
+
+            if not locus_hits:
+                # Fallback when a synthetic caller populated alternatives directly without results_02 peptides
+                ranked_recs = rank_candidates(records, free_energies=fe_map, policy=active_priority)
+                ordered_orfs = [orf_by_id[r.orf_id] for r in ranked_recs]
+                col = ORFCollection()
+                col.add_orfs(ordered_orfs)
+                col.set_priority(ordered_orfs[0])
+                col.emitted_priorities = [ordered_orfs[0]]
+                col.dual_start_conflict = False
+                col.peptide_admissibility_conflict = False
+                updated_alternatives[stop] = col
+                continue
+
+            sel = select_locus_proteoforms(
+                locus_key=stop,
+                candidates=records,
+                locus_peptides=locus_hits,
+                free_energies=fe_map,
+                start_priority=active_priority,
+                dual_start_policy=active_dual,
+            )
+            selections.append(sel)
+
+            if sel.result.quarantined or sel.primary is None:
+                self.quarantined_loci[stop] = sel
+                continue
+
+            # Place Step A+B emitted/admissible candidates first; retain remaining locus members
+            # so ExtendedInformation still maps all pre-extension PSMs onto the selected priority ORF(s).
+            ranked_admissible = rank_candidates(
+                sel.result.admissible, free_energies=fe_map, policy=active_priority
+            )
+            ordered_ids: list[str] = []
+            seen_ids: set[str] = set()
+            for rec in list(sel.emitted) + ranked_admissible + records:
+                if rec.orf_id not in seen_ids:
+                    seen_ids.add(rec.orf_id)
+                    ordered_ids.append(rec.orf_id)
+            ordered_orfs = [orf_by_id[oid] for oid in ordered_ids]
+
             col = ORFCollection()
-            col.add_orfs(orfs)
-            pep_sorted[stop] = col
-        self.alternatives = pep_sorted
-        return pep_sorted
+            col.add_orfs(ordered_orfs)
+            col.set_priority(orf_by_id[sel.primary.orf_id])
+            col.emitted_priorities = [orf_by_id[rec.orf_id] for rec in sel.emitted]
+            col.dual_start_conflict = sel.result.dual_conflict
+            col.peptide_admissibility_conflict = sel.result.adm_conflict
+            updated_alternatives[stop] = col
+
+        self.alternatives = updated_alternatives
+        self.locus_selections = selections
+        self.summary_record = summarize_selections(self.subset.lower(), selections)
+
+        if diagnostics_dir is not None:
+            write_conflict_diagnostics(diagnostics_dir, selections)
+
+        return selections
+
+    def sort_by_peptides(self):
+        """Re-scan locus peptides and apply Contract 3 Step A + Step B selection (BUG-09A2 active by default)."""
+        self.select_start_codons()
+        return self.alternatives
 
     def get_priorities(self):
-        """Return top-ranked ORF name per locus."""
+        """Return top-ranked priority ORF name per locus."""
         priorities = []
-        for stop in self.alternatives:
-            for orf in self.alternatives[stop]:
+        for stop, collection in self.alternatives.items():
+            if collection.priority is not None:
+                priorities.append(collection.priority.name)
+                continue
+            for orf in collection:
                 priorities.append(orf.name)
                 break
         return priorities

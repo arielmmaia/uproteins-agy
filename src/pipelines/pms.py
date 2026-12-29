@@ -82,14 +82,32 @@ class PostMSPipeline(object):
         self.fdr_diagnostics = data_filter.fdr_diagnostics
 
     def _select_codons(self):
+        start_priority = getattr(self.args, "start_priority", "published_atg_len_only")
+        dual_start_policy = getattr(self.args, "dual_start_policy", "prefer_full_cds_flag")
+        common_kwargs = dict(
+            genome=self.args.genome,
+            maxsize=self.args.maxsize,
+            testing=self.testing,
+            starts=getattr(self.args, "starts", None),
+            stops=getattr(self.args, "stops", None),
+            proteome=getattr(self.args, "proteome", None),
+            catalog_path=self._default_catalog_path(),
+            start_priority=start_priority,
+            dual_start_policy=dual_start_policy,
+        )
         if self.filetype == 'genome':
-            alts_pre_rf = AltCodons(file='Genome/post_perc/genome_results_02.txt', genome=self.args.genome,
-                                    maxsize=self.args.maxsize, testing=self.testing)
+            alts_pre_rf = AltCodons(
+                file='Genome/post_perc/genome_results_02.txt',
+                **common_kwargs,
+            )
         elif self.filetype == 'transcriptome':
-            alts_pre_rf = AltCodons(file='Transcriptome/post_perc/transcriptome_results_02.txt',
-                                    genome=self.args.genome, maxsize=self.args.maxsize,
-                                    transcriptome_gff='assembled.gtf', assembly="HISAT/transcripts.fasta",
-                                    subset="Transcriptome", testing=self.testing)
+            alts_pre_rf = AltCodons(
+                file='Transcriptome/post_perc/transcriptome_results_02.txt',
+                transcriptome_gff='assembled.gtf',
+                assembly="HISAT/transcripts.fasta",
+                subset="Transcriptome",
+                **common_kwargs,
+            )
         else:
             raise FiletypeError
         alts_pre_rf.extend_orfs(args=self.args)
@@ -107,10 +125,11 @@ class PostMSPipeline(object):
                 raise FiletypeError
             alts = genome_rbs.get_free_energy()
             alts_pre_rf.alternatives = alts
-        alts_pre_rf.sort_by_coordinates()
-        alts_pre_rf.sort_by_atg()
-        alts_pre_rf.sort_by_shine()
-        alts_pre_rf.sort_by_peptides()
+        alts_pre_rf.select_start_codons(
+            start_priority=start_priority,
+            dual_start_policy=dual_start_policy,
+            diagnostics_dir=f'{self.folder}/post_perc',
+        )
         priorities = alts_pre_rf.get_priorities()
         ext = ExtendedInformation(folder=self.folder, filetype=self.filetype, alternatives=alts_pre_rf.alternatives)
         ext.filter_alternatives(priorities)

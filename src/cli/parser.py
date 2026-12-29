@@ -485,6 +485,23 @@ _postms_parser.add_argument(
     "When omitted (default None), _protein_results.txt is still read to annotate protein_qvalue "
     "and single_peptide_only without silently discarding single-peptide smORFs."
 )
+_postms_parser.add_argument(
+    "--start-priority",
+    dest="start_priority",
+    choices=("published_atg_len_only", "proposed_atg_rbs_len", "rbs_overrides_atg"),
+    default="published_atg_len_only",
+    help="Start-codon ranking policy applied within Step A admissible candidates (METH-09). "
+    "Provisional default: 'published_atg_len_only' (ATG > length > valid RBS)."
+)
+_postms_parser.add_argument(
+    "--dual-start-policy",
+    dest="dual_start_policy",
+    choices=("prefer_full_cds_flag", "prefer_highest_evidence", "emit_both_proteoforms"),
+    default="prefer_full_cds_flag",
+    help="Conflict-resolution policy when both upstream standard peptides and downstream "
+    "near-cognate initiator-M peptides support a locus (METH-09). "
+    "Provisional default: 'prefer_full_cds_flag'."
+)
 
 # =============
 # VALIDATE MODE
