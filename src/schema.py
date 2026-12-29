@@ -40,9 +40,9 @@ Strand = Literal["+", "-"]
 
 
 def normalize_strand(raw_strand: str) -> Strand:
-    """Normalize legacy ('forward'/'reverse'/'+'/'-') strand strings to '+' or '-'."""
+    """Normalize legacy ('forward'/'reverse'/'+'/'-'/unstranded '.') strand strings to '+' or '-'."""
     s = str(raw_strand).strip().lower()
-    if s in ("+", "forward", "fwd", "f", ""):
+    if s in ("+", "forward", "fwd", "f", "", "."):
         return "+"
     if s in ("-", "reverse", "rev", "r"):
         return "-"

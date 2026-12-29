@@ -189,7 +189,21 @@ class FrameTranslator:
         table: int = 11,
         circular: bool = False,
     ):
-        """Return all valid CDS ORFs across the three reading frames of each sequence."""
+        """Return all valid CDS ORFs across the three reading frames of each sequence.
+
+        Coordinate convention (1-based closed CDS excluding stop codon):
+        - Non-wrapping forward: ``1 <= start_1b < end_1b <= L``
+        - Non-wrapping reverse: ``1 <= end_1b < start_1b <= L`` (``start_1b > end_1b``)
+        - Circular origin-spanning (on doubled circle ``[1..2L]``):
+          * Forward: ``1 <= start_1b <= L < end_1b <= 2L`` (``start_1b < end_1b``,
+            ``end_1b - start_1b + 1 == len(orf_dna)``).
+          * Reverse: ``1 <= end_1b <= L < start_1b <= 2L`` (``start_1b > end_1b``,
+            ``start_1b - end_1b + 1 == len(orf_dna)``), where ``start_1b = 2L - raw_start``
+            (5'-most base on copy 2) and ``end_1b = 2L - raw_end + 1`` (3'-most base on copy 1).
+          In both strands, every coordinate wraps onto ``[1..L]`` via ``((c - 1) % L) + 1`` and
+          ``(seq + seq)[min(start_1b, end_1b) - 1 : max(start_1b, end_1b)]`` (reverse-complemented
+          for reverse strand) recovers the exact ``orf_dna`` sequence.
+        """
         orfs: list[ORF] = []
         pattern = re.compile(f"({start_pattern})(...)+?({stop_pattern})")
         for idx, seq_str in enumerate(sequences):
@@ -207,6 +221,8 @@ class FrameTranslator:
                 if not circular and raw_end > seq_len:
                     continue
                 orf_dna = match.group()
+                if circular and len(orf_dna) > seq_len:
+                    continue
                 if not self.__within_limits(orf_dna) or "*" in orf_dna:
                     continue
                 if strand == "reverse":
@@ -214,9 +230,9 @@ class FrameTranslator:
                         start_1b = seq_len - raw_start
                         end_1b = seq_len - raw_end + 1
                     else:
-                        # Circular origin-spanning ORF on reverse strand: preserve valid 1-based span
-                        start_1b = seq_len - raw_start
-                        end_1b = start_1b + len(orf_dna) - 1
+                        # Doubled-circle 1-based reverse convention: start_1b > L >= end_1b >= 1
+                        start_1b = 2 * seq_len - raw_start
+                        end_1b = 2 * seq_len - raw_end + 1
                 else:
                     start_1b = raw_start + 1
                     end_1b = raw_end

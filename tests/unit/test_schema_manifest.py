@@ -642,4 +642,191 @@ def test_results_wrapper_catalog_extended_minus_strand_transcript_v2_and_legacy(
             assert "Transcript Coordinates" not in df_out.columns
 
 
+@pytest.mark.unit
+def test_database_translate_transcriptome_catalog_projects_true_genomic_coords(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Contract 1 regression: Database.translate() must project transcriptome ORFs from
+    assembled.gtf (and external_gtf) onto true genomic contig/strand/coordinates for +, -,
+    multi-isoform, and unstranded '.' transcripts, while preserving tx_start/tx_end/tx_stop_coord."""
+    from argparse import Namespace
+
+    from src.database.database import Database as DBDriver
+    from src.postprocess.resultwrapper import ResultsWrapper
+    from src.postprocess.specfilt import Coordinator
+    from src.sequtils.conversion import StrandConverter
+
+    monkeypatch.chdir(tmp_path)
+
+    # Construct a 220-nt synthetic genome on contig NC_000962.3 with exact embedded transcripts:
+    # 1) '+' transcript gene-Rv2975a at 21..70 (50 nt):
+    #      tx 1..6 = CCCCCC, tx 7..39 = ATG + AAA*10 (MKKKKKKKKKK), tx 40..42 = TAA, tx 43..50 = TTTTTTTT
+    #      -> genomic 27..59 (+), genome_stop_coord = 60
+    tx_plus_rna = "CCCCCC" + "ATG" + "AAA" * 10 + "TAA" + "TTTTTTTT"
+    assert len(tx_plus_rna) == 50
+
+    # 2) '-' transcript gene-Rv2535c at 101..160 (60 nt):
+    #      tx 1..9 = GGGGGGGGG, tx 10..42 = ATG + CCC*10 (MPPPPPPPPPP), tx 43..45 = TAG, tx 46..60 = A*15
+    #      -> genomic: 160 - 42 + 1 = 119 .. 160 - 10 + 1 = 151 (-), genome_stop_coord = 118
+    tx_minus_rna = "GGGGGGGGG" + "ATG" + "CCC" * 10 + "TAG" + "A" * 15
+    assert len(tx_minus_rna) == 60
+    tx_minus_genomic_plus = StrandConverter([tx_minus_rna]).complement().reverse()[0]
+
+    # 3) '.' unstranded transcript uproteins.2.1 at 171..215 (45 nt):
+    #      tx 1..3 = TTT, tx 4..36 = ATG + GGC*10 (MGGGGGGGGGG), tx 37..39 = TAA, tx 40..45 = CCCCCC
+    #      -> genomic 174..206 (+), genome_stop_coord = 207
+    tx_dot_rna = "TTT" + "ATG" + "GGC" * 10 + "TAA" + "CCCCCC"
+    assert len(tx_dot_rna) == 45
+
+    genome_seq = (
+        "C" * 20                  # 1..20
+        + tx_plus_rna             # 21..70
+        + "T" * 30                # 71..100
+        + tx_minus_genomic_plus   # 101..160
+        + "C" * 10                # 161..170
+        + tx_dot_rna              # 171..215
+        + "T" * 5                 # 216..220
+    )
+    assert len(genome_seq) == 220
+
+    genome_fa = tmp_path / "genome.fasta"
+    genome_fa.write_text(f">NC_000962.3\n{genome_seq}\n")
+
+    hisat_dir = tmp_path / "HISAT"
+    hisat_dir.mkdir(parents=True, exist_ok=True)
+    tx_fa = hisat_dir / "transcripts.fasta"
+    tx_fa.write_text(
+        f">gene-Rv2975a\n{tx_plus_rna}\n"
+        f">gene-Rv2535c\n{tx_minus_rna}\n"
+        f">uproteins.1.2\n{tx_plus_rna}\n"
+        f">uproteins.2.1\n{tx_dot_rna}\n"
+    )
+
+    gtf_text = (
+        "# StringTie synthetic GTF\n"
+        'NC_000962.3\tRefSeq\ttranscript\t21\t70\t.\t+\t.\tgene_id "gene-Rv2975a"; transcript_id "gene-Rv2975a";\n'
+        'NC_000962.3\tRefSeq\ttranscript\t101\t160\t.\t-\t.\tgene_id "gene-Rv2535c"; transcript_id "gene-Rv2535c";\n'
+        'NC_000962.3\tStringTie\ttranscript\t21\t70\t1000\t+\t.\tgene_id "uproteins.1"; transcript_id "uproteins.1.2";\n'
+        'NC_000962.3\tStringTie\ttranscript\t171\t215\t1000\t.\t.\tgene_id "uproteins.2"; transcript_id "uproteins.2.1";\n'
+    )
+    (tmp_path / "assembled.gtf").write_text(gtf_text)
+
+    args = Namespace(
+        genome=str(genome_fa),
+        transcriptome=True,
+        minsize=30,
+        maxsize=300,
+        starts=["ATG"],
+        stops=["TAA", "TAG", "TGA"],
+    )
+    DBDriver(args).translate()
+
+    tx_cat_path = tmp_path / "transcriptome_orf_catalog.sqlite"
+    g_cat_path = tmp_path / "orf_catalog.sqlite"
+    tx_recs = ORFCatalog(tx_cat_path).read_records()
+    g_recs = ORFCatalog(g_cat_path).read_records()
+
+    by_tx = {r.transcript_id: r for r in tx_recs}
+    assert set(by_tx.keys()) == {"gene-Rv2975a", "gene-Rv2535c", "uproteins.1.2", "uproteins.2.1"}
+
+    # Plus-strand transcript
+    r_plus = by_tx["gene-Rv2975a"]
+    assert r_plus.source_db == "transcriptome"
+    assert r_plus.contig == "NC_000962.3"
+    assert r_plus.strand == "+"
+    assert (r_plus.genome_start, r_plus.genome_end, r_plus.genome_stop_coord) == (27, 59, 60)
+    assert (r_plus.tx_start, r_plus.tx_end, r_plus.tx_stop_coord) == (7, 39, 40)
+    assert r_plus.aa_seq == "MKKKKKKKKKK"
+    assert r_plus.genome_start != r_plus.tx_start
+
+    # Minus-strand transcript
+    r_minus = by_tx["gene-Rv2535c"]
+    assert r_minus.source_db == "transcriptome"
+    assert r_minus.contig == "NC_000962.3"
+    assert r_minus.strand == "-"
+    assert (r_minus.genome_start, r_minus.genome_end, r_minus.genome_stop_coord) == (119, 151, 118)
+    assert (r_minus.tx_start, r_minus.tx_end, r_minus.tx_stop_coord) == (10, 42, 43)
+    assert r_minus.aa_seq == "MPPPPPPPPPP"
+    assert r_minus.genome_start != r_minus.tx_start
+
+    # Multi-isoform ID preserved intact
+    r_iso = by_tx["uproteins.1.2"]
+    assert r_iso.transcript_id == "uproteins.1.2"
+    assert (r_iso.contig, r_iso.strand, r_iso.genome_start, r_iso.genome_end) == ("NC_000962.3", "+", 27, 59)
+
+    # Unstranded '.' transcript projected cleanly onto '+' genomic coordinates
+    r_dot = by_tx["uproteins.2.1"]
+    assert r_dot.contig == "NC_000962.3"
+    assert r_dot.strand == "+"
+    assert (r_dot.genome_start, r_dot.genome_end, r_dot.genome_stop_coord) == (174, 206, 207)
+    assert (r_dot.tx_start, r_dot.tx_end, r_dot.tx_stop_coord) == (4, 36, 37)
+
+    # Exact parity with 6-frame genome catalog for both '+' and '-' ORFs
+    genome_loci = {
+        (r.contig, r.strand, r.genome_start, r.genome_end, r.genome_stop_coord, r.aa_seq)
+        for r in g_recs
+    }
+    assert ("NC_000962.3", "+", 27, 59, 60, "MKKKKKKKKKK") in genome_loci
+    assert ("NC_000962.3", "-", 119, 151, 118, "MPPPPPPPPPP") in genome_loci
+
+    # Downstream Coordinator & ResultsWrapper consuming this catalog directly preserve genomic + tx coords
+    utps = tmp_path / "tx_utps.txt"
+    pd.DataFrame([
+        {"PSMId": "p1", "proteinIds": r_plus.orf_id, "Genome Coordinates": "1-1", "Unique Peptide": True},
+        {"PSMId": "p2", "proteinIds": r_minus.orf_id, "Genome Coordinates": "1-1", "Unique Peptide": True},
+    ]).to_csv(utps, sep="\t", index=False)
+    proteined = tmp_path / "tx_proteined.txt"
+    pd.DataFrame([
+        {"SpecFile": "r1.mzML", "ScanNum": 1, "Peptide": "MKKKKKKKKKK", "Protein": r_plus.orf_id},
+        {"SpecFile": "r1.mzML", "ScanNum": 2, "Peptide": "MPPPPPPPPPP", "Protein": r_minus.orf_id},
+    ]).to_csv(proteined, sep="\t", index=False)
+
+    coord_out = tmp_path / "tx_coord.tsv"
+    Coordinator(str(utps), str(proteined), catalog_path=tx_cat_path).add_information(str(coord_out))
+    coord_df = pd.read_csv(coord_out, sep="\t").set_index("orf_id")
+    assert coord_df.loc[r_plus.orf_id, "Genome Coordinates"] == "27-59"
+    assert coord_df.loc[r_minus.orf_id, "Genome Coordinates"] == "119-151"
+    assert coord_df.loc[r_minus.orf_id, "strand"] == "-"
+
+    ResultsWrapper(
+        df=str(coord_out),
+        folder=str(tmp_path / "tx_out"),
+        filetype="transcriptome",
+        catalog_path=tx_cat_path,
+        legacy_columns=True,
+    ).reformat(pre_validation=True)
+    res_df = pd.read_csv(
+        tmp_path / "tx_out" / "Results" / "transcriptome_pre_validation_results.txt", sep="\t"
+    ).set_index("orf_id")
+    assert res_df.loc[r_plus.orf_id, "Genome Coordinates"] == "27-59"
+    assert res_df.loc[r_plus.orf_id, "Transcript Coordinates"] == "7-39"
+    assert res_df.loc[r_minus.orf_id, "Genome Coordinates"] == "119-151"
+    assert res_df.loc[r_minus.orf_id, "Transcript Coordinates"] == "10-42"
+    assert res_df.loc[r_minus.orf_id, "contig"] == "NC_000962.3"
+    assert res_df.loc[r_minus.orf_id, "strand"] == "-"
+
+    # Also verify direct Database(args).translate() works with args.external_gtf / external_transcriptome
+    ext_dir = tmp_path / "ext_run"
+    ext_dir.mkdir()
+    monkeypatch.chdir(ext_dir)
+    ext_gtf = tmp_path / "external_custom.gtf"
+    ext_gtf.write_text(gtf_text)
+    ext_args = Namespace(
+        genome=str(genome_fa),
+        transcriptome=True,
+        external_gtf=str(ext_gtf),
+        external_transcriptome=str(tx_fa),
+        minsize=30,
+        maxsize=300,
+        starts=["ATG"],
+        stops=["TAA", "TAG", "TGA"],
+    )
+    DBDriver(ext_args).translate()
+    ext_by_tx = {r.transcript_id: r for r in ORFCatalog(ext_dir / "transcriptome_orf_catalog.sqlite").read_records()}
+    assert (ext_by_tx["gene-Rv2535c"].genome_start, ext_by_tx["gene-Rv2535c"].genome_end) == (119, 151)
+    assert ext_by_tx["gene-Rv2535c"].strand == "-"
+
+
+
 

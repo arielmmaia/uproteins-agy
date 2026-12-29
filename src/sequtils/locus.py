@@ -17,12 +17,13 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+from __future__ import annotations
+
 import re
 
 import pandas as pd
 
 from .orflib import ORF, ORFCollection
-
 
 GFF_COLUMNS = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attributes']
 
@@ -85,7 +86,7 @@ def _read_gff_table(gff_path) -> pd.DataFrame:
     return df
 
 
-class RefSeqGFF(object):
+class RefSeqGFF:
     def __init__(self, gff=None):
         self.gff = gff
 
@@ -131,7 +132,7 @@ class RefSeqGFF(object):
         return orf_dict
 
 
-class StringTieGFF(object):
+class StringTieGFF:
     """Non-mutating StringTie GTF parser preserving full transcript/isoform IDs (BUG-21B1/B2)."""
 
     def __init__(self, gff):
@@ -141,21 +142,52 @@ class StringTieGFF(object):
         df = _read_gff_table(self.gff)
         if df.empty:
             return ORFCollection()
-        df = df[df["feature"] == "transcript"].copy()
-        orf_list = []
-        for _, row in df.iterrows():
+        tx_df = df[df["feature"] == "transcript"].copy()
+        if not tx_df.empty:
+            orf_list = []
+            for _, row in tx_df.iterrows():
+                attrs = parse_gtf_attributes(row["attributes"])
+                tx_id = attrs.get("transcript_id") or attrs.get("ID") or attrs.get("gene_id")
+                if not tx_id:
+                    continue
+                orf = ORF(
+                    name=tx_id,
+                    start=int(row["start"]),
+                    end=int(row["end"]),
+                    strand=str(row["strand"]),
+                    chromosome=str(row["seqname"]),
+                )
+                orf_list.append(orf)
+            return ORFCollection().add_orfs(orf_list)
+
+        exon_df = df[df["feature"] == "exon"].copy()
+        grouped: dict[str, dict[str, object]] = {}
+        for _, row in exon_df.iterrows():
             attrs = parse_gtf_attributes(row["attributes"])
             tx_id = attrs.get("transcript_id") or attrs.get("ID") or attrs.get("gene_id")
             if not tx_id:
                 continue
-            orf = ORF(
+            s, e = int(row["start"]), int(row["end"])
+            if tx_id not in grouped:
+                grouped[tx_id] = {
+                    "start": min(s, e),
+                    "end": max(s, e),
+                    "strand": str(row["strand"]),
+                    "chromosome": str(row["seqname"]),
+                }
+            else:
+                grouped[tx_id]["start"] = min(int(grouped[tx_id]["start"]), s, e)
+                grouped[tx_id]["end"] = max(int(grouped[tx_id]["end"]), s, e)
+        orf_list = [
+            ORF(
                 name=tx_id,
-                start=int(row["start"]),
-                end=int(row["end"]),
-                strand=str(row["strand"]),
-                chromosome=str(row["seqname"]),
+                start=int(meta["start"]),
+                end=int(meta["end"]),
+                strand=str(meta["strand"]),
+                chromosome=str(meta["chromosome"]),
             )
-            orf_list.append(orf)
+            for tx_id, meta in grouped.items()
+        ]
         return ORFCollection().add_orfs(orf_list)
 
     def get_dict(self):
@@ -224,7 +256,7 @@ def parse_genome_orf_coords(protein: str) -> tuple[int | None, int | None]:
     return (min(s, e), max(s, e))
 
 
-class GenomeCoordinatesRNA(object):
+class GenomeCoordinatesRNA:
     """Project transcriptome ORF coordinates onto 1-based closed genomic coordinates (BUG-08A)."""
 
     def __init__(self, psm_table, string_dict, ref_dict=None, catalog_index=None):
@@ -290,7 +322,7 @@ def findnth(string, substring, n):
     return len(string) - len(parts[-1]) - len(substring)
 
 
-class GenomeCoordinates(object):
+class GenomeCoordinates:
     """Resolve 1-based closed genomic coordinates for genome ORFs."""
 
     def __init__(self, psm_table, ref_dict=None, catalog_index=None):

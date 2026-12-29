@@ -11,12 +11,10 @@ from __future__ import annotations
 import inspect
 import pathlib
 
-import pandas as pd
 import pytest
 
 from src.database import database_generator as dg
 from src.database.database import Database as DBDriver
-from src.sequtils.database import SQLDatabase
 from src.sequtils.frame_translation import FrameTranslator
 from src.sequtils.orflib import ORF, ORFCollection
 from src.sequtils.postsearch.subsets import SequenceFinder
@@ -28,6 +26,7 @@ def test_multi_contig_and_multi_rrna(tmp_path: pathlib.Path, monkeypatch: pytest
     """BUG-15: Genome database translation must retain contig IDs (entry='full'),
     and downstream AltCodons/SDInspection must resolve per-contig sequences and all rRNA records."""
     from argparse import Namespace
+
     from src.schema import ORFCatalog
     from src.upstream.rbs import SDInspection
 
@@ -138,10 +137,12 @@ def test_iupac_and_lowercase_dna(synthetic_workspace: SyntheticWorkspace, tmp_pa
     ).parse_frames(starts=["ATG"], stops=["TAA", "TAG", "TGA"], seqtype="aa")
     assert any(o.seq == "MKWK" for o in myco_orfs), f"Table 4 failed TGA->W: {[o.seq for o in myco_orfs]}"
 
-    # METH-07: --circular detects origin-spanning ORFs
+    # METH-07: --circular detects origin-spanning ORFs on forward strand with doubled-circle 1-based coords
     circ_fa = tmp_path / "circ.fa"
-    # Total 45 nt: pos 37..45 is 'ATGAAAAAA' + pos 1..9 is 'CCCGGGTAA' -> origin-spanning 'MKKPG' (15 nt CDS)
-    circ_fa.write_text(">plasmid_circ\nCCCGGGTAA" + "TTT" * 9 + "ATGAAAAAA\n")
+    # Total L = 45 nt: pos 37..45 is 'ATGAAAAAA' + pos 1..9 is 'CCCGGGTAA' -> origin-spanning 'MKKPG' (15 nt CDS)
+    fwd_circ_seq = "CCCGGGTAA" + "TTT" * 9 + "ATGAAAAAA"
+    assert len(fwd_circ_seq) == 45
+    circ_fa.write_text(f">plasmid_circ\n{fwd_circ_seq}\n")
     linear_orfs = GenomeTranslator(
         sequence=str(circ_fa), form="fasta", minsize=12, maxsize=300, circular=False
     ).parse_frames(starts=["ATG"], stops=["TAA"], seqtype="aa")
@@ -149,7 +150,71 @@ def test_iupac_and_lowercase_dna(synthetic_workspace: SyntheticWorkspace, tmp_pa
         sequence=str(circ_fa), form="fasta", minsize=12, maxsize=300, circular=True
     ).parse_frames(starts=["ATG"], stops=["TAA"], seqtype="aa")
     assert not any(o.seq == "MKKPG" for o in linear_orfs)
-    assert any(o.seq == "MKKPG" for o in circ_orfs)
+    fwd_hits = [o for o in circ_orfs if o.seq == "MKKPG" and o.strand == "forward"]
+    assert len(fwd_hits) == 1
+    assert (fwd_hits[0].start, fwd_hits[0].end) == (37, 51)
+    assert (fwd_circ_seq + fwd_circ_seq)[fwd_hits[0].start - 1 : fwd_hits[0].end] == "ATGAAAAAACCCGGG"
+
+
+@pytest.mark.unit
+def test_circular_reverse_strand_origin_spanning_coordinates(tmp_path: pathlib.Path):
+    """METH-07 follow-up: reverse-strand circular origin-spanning ORFs must follow the doubled-circle
+    1-based convention (1 <= end <= L < start <= 2L, start > end) with exact modulo-L boundaries."""
+    from src.database.database import _orfs_to_records
+    from src.sequtils.conversion import StrandConverter
+    from src.sequtils.frame_translation import GenomeTranslator
+
+    # L = 45 nt circular plasmid whose reverse complement spans the origin:
+    # Reverse CDS (5'->3'): genomic 9..1 ('ATGAAAAAA') + genomic 45..40 ('CCCGGG'), stop 'TAA' at 39..37.
+    # On '+' strand:
+    #   pos 1..9   = revcomp('ATGAAAAAA') = 'TTTTTTCAT'
+    #   pos 10..36 = 'G' * 27 (no stops/starts interfering)
+    #   pos 37..39 = revcomp('TAA')       = 'TTA'
+    #   pos 40..45 = revcomp('CCCGGG')    = 'CCCGGG'
+    rev_circ_seq = "TTTTTTCAT" + "G" * 27 + "TTA" + "CCCGGG"
+    L = len(rev_circ_seq)
+    assert L == 45
+
+    fa = tmp_path / "rev_circ.fa"
+    fa.write_text(f">plasmid_rev\n{rev_circ_seq}\n")
+
+    linear = GenomeTranslator(
+        sequence=str(fa), form="fasta", minsize=12, maxsize=300, circular=False
+    ).parse_frames(starts=["ATG"], stops=["TAA"], seqtype="aa", entry="full")
+    assert not any(o.seq == "MKKPG" for o in linear)
+
+    circular = GenomeTranslator(
+        sequence=str(fa), form="fasta", minsize=12, maxsize=300, circular=True
+    ).parse_frames(starts=["ATG"], stops=["TAA"], seqtype="aa", entry="full")
+    rev_hits = [o for o in circular if o.seq == "MKKPG" and o.strand == "reverse"]
+    assert len(rev_hits) == 1
+    hit = rev_hits[0]
+
+    # Doubled-circle reverse convention: start > end, 1 <= end <= L < start <= 2L
+    assert hit.start == 54 and hit.end == 40
+    assert hit.start > hit.end
+    assert 1 <= hit.end <= L < hit.start <= 2 * L
+    assert hit.start - hit.end + 1 == 15
+
+    # Wrapping back to [1..L] recovers exact genomic 5' start (9) and 3' end (40)
+    assert ((hit.start - 1) % L) + 1 == 9
+    assert ((hit.end - 1) % L) + 1 == 40
+
+    # Extracting from doubled sequence and reverse-complementing yields the exact CDS
+    doubled = rev_circ_seq + rev_circ_seq
+    extracted_plus = doubled[hit.end - 1 : hit.start]
+    extracted_cds = StrandConverter([extracted_plus]).complement().reverse()[0]
+    assert extracted_cds == "ATGAAAAAACCCGGG"
+
+    # Contract 1 ORFRecord round-trip validates cleanly with positive stop coord 39 (mod 45 == 39)
+    recs = _orfs_to_records([hit], "genome", "g")
+    assert len(recs) == 1
+    rec = recs[0]
+    assert rec.strand == "-"
+    assert (rec.genome_start, rec.genome_end, rec.genome_stop_coord) == (40, 54, 39)
+    assert rec.length_nt == 15
+    assert ((rec.genome_stop_coord - 1) % L) + 1 == 39
+
 
 
 @pytest.mark.unit
@@ -194,7 +259,7 @@ def test_orflib_edge_cases(tmp_path: pathlib.Path):
     fa = tmp_path / "orfs.fasta"
     fa.write_text(">o1\nMPEPTIDEK\n")
     coll = ORFCollection().read_fasta(str(fa))
-    assert len(coll) == 1 and list(coll)[0].seq == "MPEPTIDEK"
+    assert len(coll) == 1 and next(iter(coll)).seq == "MPEPTIDEK"
 
     o_coord = ORF(name="g1", seq="MPEPTIDEK", start=100, end=127, strand="forward")
     o_coord.MSPeptides = ["NOTPRESENT", "TIDE"]
