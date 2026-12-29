@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 from src.postprocess.extinfo import ExtendedInformation
-from src.sequtils.orflib import AltCodons, ORF, ORFCollection
+from src.sequtils.orflib import ORF, AltCodons, ORFCollection
 
 
 def _make_altcodons_from_seq(
@@ -220,8 +220,22 @@ def test_step_a_fail_closed_admissibility(tmp_path: pathlib.Path):
     assert ac_both.summary_record.proteoform_count == 2
     ext = ExtendedInformation(alternatives=ac_both.alternatives, results=ac_both.df)
     ext.extract_spectra()
+    assert len(ext.results) == 2
     assert len(set(ext.results["Extended ORF"])) == 2
     assert ext.results["dual_start_conflict"].all()
+    assert ext.results["peptide_admissibility_conflict"].all()
+    assert ext.excluded_unmatched_psm_rows == 0
+    # Strict per-proteoform peptide routing: each PSM appears ONLY under the proteoform containing it
+    scan10 = ext.results[ext.results["ScanNum"] == 10]
+    scan11 = ext.results[ext.results["ScanNum"] == 11]
+    assert len(scan10) == 1 and scan10["aa_seq"].iloc[0] == "MKKKKKKKKKK"
+    assert int(scan10["genome_start"].iloc[0]) == 16 and int(scan10["genome_end"].iloc[0]) == 48
+    assert len(scan11) == 1 and scan11["aa_seq"].iloc[0] == "MAAAVKKKKKKKKKK"
+    assert int(scan11["genome_start"].iloc[0]) == 4 and int(scan11["genome_end"].iloc[0]) == 48
+    for _, r in ext.results.iterrows():
+        assert r["orf_id"] == r["Extended ORF"]
+        assert r["aa_seq"] == r["Extended Sequence"]
+        assert r["Fixed Peptides"] in r["aa_seq"]
 
     # 6. Zero-match quarantine (METH-09): locus with unmatched peptide quarantined, never guessed
     df_unmatched = [{
@@ -238,6 +252,44 @@ def test_step_a_fail_closed_admissibility(tmp_path: pathlib.Path):
     assert "chr1:+:48" in ac_q.quarantined_loci
     assert (q_diag / "quarantined_unmatched_loci.tsv").is_file()
     assert (q_diag / "unmatched_locus_peptides.tsv").is_file()
+
+    # 7. Surviving locus with one matched peptide + one unmatched peptide:
+    #    exclude unmatched PSM row from emitted output and log it in diagnostics
+    mixed_dir = tmp_path / "mixed_unmatched"
+    mixed_dir.mkdir()
+    df_mixed = [
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 201,
+            "Protein": "gORF_chr1_1_16-48_forward", "Genome Coordinates": "16-48",
+            "ORF Sequence": "MKKKKKKKKKK", "Peptide": "-.KKKKKKKKKK.K",
+            "q-value": 0.001, "posterior_error_prob": 0.001,
+        },
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 202,
+            "Protein": "gORF_chr1_1_16-48_forward", "Genome Coordinates": "16-48",
+            "ORF Sequence": "MKKKKKKKKKK", "Peptide": "ZZZZZZZ",
+            "q-value": 0.001, "posterior_error_prob": 0.001,
+        },
+    ]
+    ac_mix = _make_altcodons_from_seq(mixed_dir, seq, df_mixed)
+    ac_mix.extend_orfs()
+    mix_diag = mixed_dir / "diag"
+    ac_mix.select_start_codons(diagnostics_dir=mix_diag)
+    assert len(ac_mix.alternatives) == 1
+    assert "chr1:+:48" not in ac_mix.quarantined_loci
+    unmatched_tsv = pd.read_csv(mix_diag / "unmatched_locus_peptides.tsv", sep="\t")
+    assert "ZZZZZZZ" in set(unmatched_tsv["peptide_unmod"])
+
+    ext_mix = ExtendedInformation(alternatives=ac_mix.alternatives, results=ac_mix.df)
+    ext_mix.extract_spectra()
+    assert ext_mix.excluded_unmatched_psm_rows == 1
+    assert len(ext_mix.results) == 1
+    assert int(ext_mix.results["ScanNum"].iloc[0]) == 201
+    assert ext_mix.results["Fixed Peptides"].iloc[0] in ext_mix.results["aa_seq"].iloc[0]
+    assert int(ext_mix.results["genome_start"].iloc[0]) == 4
+    assert int(ext_mix.results["genome_end"].iloc[0]) == 48
+    assert bool(ext_mix.results["dual_start_conflict"].iloc[0]) is False
+    assert bool(ext_mix.results["peptide_admissibility_conflict"].iloc[0]) is False
 
 
 @pytest.mark.unit

@@ -10,7 +10,6 @@ import subprocess
 
 import pytest
 
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BENCHMARK_SCRIPT = REPO_ROOT / "scripts" / "benchmark_mtb_fixture.py"
 
@@ -29,6 +28,7 @@ def _has_fixture_commit(git_rev: str = "cebff8a~1") -> bool:
         cwd=REPO_ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     return proc.returncode == 0
 
@@ -196,7 +196,11 @@ def test_benchmark_computes_live_mtb_metrics():
     assert sf["batch_2000_positives_in_first_100"] == 3
 
     # Live METH-09 start-priority & dual-start policy comparison on Mtb genome & transcriptome
-    m09 = report["meth09_policy_comparison"]["subsets"]
+    m09_root = report["meth09_policy_comparison"]
+    assert any("Turner-99" in c and "Free2Bind" in c for c in m09_root["caveats"])
+    assert any("single-sample assembly" in c for c in m09_root["caveats"])
+    m09 = m09_root["subsets"]
+
     g = m09["genome"]
     assert g["evaluated_rows"] == 14787
     assert g["input_loci_total"] == 5626
@@ -206,11 +210,14 @@ def test_benchmark_computes_live_mtb_metrics():
     assert g_pub["unique_loci_count"] == 5626
     assert g_pub["quarantined_loci"] == 0
     assert g_pub["dual_start_conflict_loci"] == 209
+    assert g_pub["excluded_unmatched_psm_rows"] == 0
     assert g_pub["non_conflict_psm_missing_fixed_pep_exact"] == 0
     assert g_pub["non_conflict_psm_missing_fixed_pep_non_nterm"] == 0
     assert g_prop["loci_differing_from_published_atg_len_only"] == 526
     assert g_rbs["loci_differing_from_published_atg_len_only"] == 1171
     assert g["dual_start_policy_comparison"]["emit_both_proteoforms"]["proteoform_count"] == 5858
+    assert g["dual_start_policy_comparison"]["emit_both_proteoforms"]["psm_missing_fixed_pep_exact"] == 0
+    assert g["dual_start_policy_comparison"]["emit_both_proteoforms"]["excluded_unmatched_psm_rows"] == 0
     assert g["dual_start_policy_comparison"]["prefer_full_cds_flag"]["proteoform_count"] == 5626
 
     t = m09["transcriptome"]
@@ -218,5 +225,9 @@ def test_benchmark_computes_live_mtb_metrics():
     t_pub = t["start_priority_comparison"]["published_atg_len_only"]
     assert t_pub["unique_loci_count"] == 1704
     assert t_pub["quarantined_loci"] == 432
-    assert t_pub["non_conflict_psm_missing_fixed_pep_non_nterm"] == 5
+    assert t_pub["excluded_unmatched_psm_rows"] == 5
+    assert t_pub["non_conflict_psm_missing_fixed_pep_exact"] == 0
+    assert t_pub["non_conflict_psm_missing_fixed_pep_non_nterm"] == 0
     assert t["dual_start_policy_comparison"]["emit_both_proteoforms"]["proteoform_count"] == 1753
+    assert t["dual_start_policy_comparison"]["emit_both_proteoforms"]["psm_missing_fixed_pep_exact"] == 0
+    assert t["dual_start_policy_comparison"]["emit_both_proteoforms"]["excluded_unmatched_psm_rows"] == 5

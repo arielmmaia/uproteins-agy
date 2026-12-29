@@ -131,7 +131,12 @@ class PostMSPipeline(object):
             diagnostics_dir=f'{self.folder}/post_perc',
         )
         priorities = alts_pre_rf.get_priorities()
-        ext = ExtendedInformation(folder=self.folder, filetype=self.filetype, alternatives=alts_pre_rf.alternatives)
+        ext = ExtendedInformation(
+            folder=self.folder,
+            filetype=self.filetype,
+            alternatives=alts_pre_rf.alternatives,
+            catalog_path=self._default_catalog_path(),
+        )
         ext.filter_alternatives(priorities)
         ext.extract_spectra()
 

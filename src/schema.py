@@ -347,6 +347,72 @@ class ORFCatalog:
         finally:
             conn.close()
 
+    def upsert_records(
+        self,
+        records: Iterable[ORFRecord],
+        source_db: str = "genome",
+    ) -> int:
+        """Atomically insert or update ORFRecords while preserving existing base records."""
+        rec_list = list(records)
+        if not rec_list:
+            return 0
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            with conn:
+                conn.execute(self._CREATE_METADATA.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
+                conn.execute(self._CREATE_ORFS.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_orfs_locus ON orfs (contig, strand, genome_stop_coord);"
+                )
+                conn.executemany(
+                    "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, ?);",
+                    [
+                        ("schema_version", SCHEMA_VERSION),
+                        ("source_db", source_db),
+                        ("created_utc", _dt.datetime.now(_dt.timezone.utc).isoformat()),
+                    ],
+                )
+                rows = [
+                    (
+                        r.orf_id,
+                        r.source_db,
+                        r.contig,
+                        r.strand,
+                        r.genome_start,
+                        r.genome_end,
+                        r.genome_stop_coord,
+                        r.length_nt,
+                        r.start_codon,
+                        r.aa_seq,
+                        r.transcript_id,
+                        r.tx_start,
+                        r.tx_end,
+                        r.tx_stop_coord,
+                        int(r.is_extended),
+                        r.parent_orf_id,
+                        int(r.exceeds_maxsize),
+                        int(r.dual_start_conflict),
+                        int(r.peptide_admissibility_conflict),
+                    )
+                    for r in rec_list
+                ]
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO orfs (
+                        orf_id, source_db, contig, strand, genome_start, genome_end,
+                        genome_stop_coord, length_nt, start_codon, aa_seq,
+                        transcript_id, tx_start, tx_end, tx_stop_coord,
+                        is_extended, parent_orf_id, exceeds_maxsize,
+                        dual_start_conflict, peptide_admissibility_conflict
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    rows,
+                )
+                return len(rows)
+        finally:
+            conn.close()
+
     def get_schema_version(self) -> str:
         conn = sqlite3.connect(str(self.db_path))
         try:
@@ -397,7 +463,6 @@ class ORFCatalog:
             ]
         finally:
             conn.close()
-
 
     def read_index(self) -> dict[str, ORFRecord]:
         """Return an exact ``{orf_id: ORFRecord}`` index for zero-regex downstream joins."""
@@ -539,5 +604,18 @@ def adapt_to_legacy_columns(df: pd.DataFrame) -> pd.DataFrame:
         ends = pd.to_numeric(out["genome_end"], errors="coerce")
         lo = starts.combine(ends, min).astype("Int64").astype(str)
         hi = starts.combine(ends, max).astype("Int64").astype(str)
-        out["Genome Coordinates"] = lo + "-" + hi
+        out["Genome Coordinates"] = [
+            f"{a}-{b}" if (pd.notna(s_v) and pd.notna(e_v)) else None
+            for a, b, s_v, e_v in zip(lo, hi, starts, ends)
+        ]
+    if "tx_start" in out.columns and "tx_end" in out.columns:
+        tx_s = pd.to_numeric(out["tx_start"], errors="coerce")
+        tx_e = pd.to_numeric(out["tx_end"], errors="coerce")
+        if tx_s.notna().any() and tx_e.notna().any():
+            tx_lo = tx_s.combine(tx_e, min).astype("Int64").astype(str)
+            tx_hi = tx_s.combine(tx_e, max).astype("Int64").astype(str)
+            out["Transcript Coordinates"] = [
+                f"{a}-{b}" if (pd.notna(s_v) and pd.notna(e_v)) else None
+                for a, b, s_v, e_v in zip(tx_lo, tx_hi, tx_s, tx_e)
+            ]
     return out

@@ -18,6 +18,7 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+import dataclasses
 import pathlib
 import re
 
@@ -96,9 +97,10 @@ class AltCodons(object):
         self.tORFs = self.__check_transcriptome(transcriptome_gff, assembly)
         self.maxsize = int(maxsize) if maxsize is not None else 300
         self.proteome_seqs = self._load_proteome_seqs(proteome)
+        self.catalog_path = pathlib.Path(catalog_path) if catalog_path is not None else None
         self.catalog_index = (
-            ORFCatalog(catalog_path).read_index()
-            if (catalog_path is not None and pathlib.Path(catalog_path).is_file())
+            ORFCatalog(self.catalog_path).read_index()
+            if (self.catalog_path is not None and self.catalog_path.is_file())
             else {}
         )
         self.df = pd.read_csv(file, sep='\t')
@@ -115,6 +117,7 @@ class AltCodons(object):
         self.locus_peptide_hits: dict[str, list[PeptideHit]] = {}
         self.locus_selections: list[LocusSelection] = []
         self.quarantined_loci: dict[str, LocusSelection] = {}
+        self.extended_selected_records: list[ORFRecord] = []
         self.summary_record = None
 
         self.alternatives = self.__fetch_orfs()
@@ -643,19 +646,22 @@ class AltCodons(object):
         start_priority: StartPriorityPolicy | None = None,
         dual_start_policy: DualStartPolicy | None = None,
         diagnostics_dir: str | pathlib.Path | None = None,
+        persist_extended_to_catalog: bool = True,
     ) -> list[LocusSelection]:
         """Run Contract 3 Step A (BUG-09A2 core ACTIVE BY DEFAULT) + Step B (METH-09 policy).
 
         Reorders each surviving locus so Step A admissible candidates rank first according to
-        ``start_priority``, sets ``collection.priority`` and ``collection.emitted_priorities``,
-        quarantines zero-match loci out of ``self.alternatives``, and optionally writes conflict
-        and quarantine TSVs into ``diagnostics_dir``.
+        ``start_priority``, attaches canonical ``priority_record`` / ``emitted_records`` and
+        ``unmatched_peptides`` on each ``ORFCollection``, upserts extended selected records
+        into ``ORFCatalog`` when ``catalog_path`` is set, quarantines zero-match loci out of
+        ``self.alternatives``, and optionally writes conflict/quarantine TSVs into ``diagnostics_dir``.
         """
         active_priority = start_priority if start_priority is not None else self.start_priority
         active_dual = dual_start_policy if dual_start_policy is not None else self.dual_start_policy
 
         selections: list[LocusSelection] = []
         updated_alternatives: dict[str, ORFCollection] = {}
+        extended_selected: list[ORFRecord] = []
         self.quarantined_loci = {}
 
         for stop, collection in self.alternatives.items():
@@ -686,8 +692,13 @@ class AltCodons(object):
                 col.add_orfs(ordered_orfs)
                 col.set_priority(ordered_orfs[0])
                 col.emitted_priorities = [ordered_orfs[0]]
+                col.priority_record = ranked_recs[0]
+                col.emitted_records = [ranked_recs[0]]
+                col.unmatched_peptides = set()
                 col.dual_start_conflict = False
                 col.peptide_admissibility_conflict = False
+                if ranked_recs[0].is_extended:
+                    extended_selected.append(ranked_recs[0])
                 updated_alternatives[stop] = col
                 continue
 
@@ -718,17 +729,39 @@ class AltCodons(object):
                     ordered_ids.append(rec.orf_id)
             ordered_orfs = [orf_by_id[oid] for oid in ordered_ids]
 
+            stamped_emitted = [
+                dataclasses.replace(
+                    rec,
+                    dual_start_conflict=bool(sel.result.dual_conflict),
+                    peptide_admissibility_conflict=bool(sel.result.adm_conflict),
+                )
+                for rec in sel.emitted
+            ]
             col = ORFCollection()
             col.add_orfs(ordered_orfs)
             col.set_priority(orf_by_id[sel.primary.orf_id])
-            col.emitted_priorities = [orf_by_id[rec.orf_id] for rec in sel.emitted]
+            col.emitted_priorities = [orf_by_id[rec.orf_id] for rec in stamped_emitted]
+            col.priority_record = stamped_emitted[0]
+            col.emitted_records = stamped_emitted
+            col.unmatched_peptides = {p.peptide_unmod for p in sel.result.unmatched}
             col.dual_start_conflict = sel.result.dual_conflict
             col.peptide_admissibility_conflict = sel.result.adm_conflict
+            for rec in stamped_emitted:
+                if rec.is_extended:
+                    extended_selected.append(rec)
             updated_alternatives[stop] = col
 
         self.alternatives = updated_alternatives
         self.locus_selections = selections
+        self.extended_selected_records = extended_selected
         self.summary_record = summarize_selections(self.subset.lower(), selections)
+
+        if persist_extended_to_catalog and self.catalog_path is not None and extended_selected:
+            ORFCatalog(self.catalog_path).upsert_records(
+                extended_selected, source_db=self.subset.lower()
+            )
+            for rec in extended_selected:
+                self.catalog_index[rec.orf_id] = rec
 
         if diagnostics_dir is not None:
             write_conflict_diagnostics(diagnostics_dir, selections)

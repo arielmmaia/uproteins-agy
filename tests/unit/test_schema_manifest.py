@@ -268,6 +268,7 @@ def test_orf_catalog_downstream_coordinator_and_legacy_columns_both_strands(
     downstream Coordinator & ResultsWrapper, and --legacy-columns preserves true 1-based closed
     genomic coordinates on BOTH '+' and '-' strands."""
     from argparse import Namespace
+
     from src.database.database import Database as DBDriver
     from src.postprocess.resultwrapper import ResultsWrapper
     from src.postprocess.specfilt import Coordinator
@@ -352,5 +353,293 @@ def test_orf_catalog_downstream_coordinator_and_legacy_columns_both_strands(
     ])
     leg = adapt_to_legacy_columns(tx_df)
     assert list(leg["Genome Coordinates"]) == ["3331905-3332045", "2859767-2859871"]
+    assert list(leg["Transcript Coordinates"]) == ["52-192", "548-652"]
+
+
+@pytest.mark.unit
+def test_orf_catalog_upsert_preserves_base_and_persists_extended(tmp_path: pathlib.Path):
+    """ORFCatalog.upsert_records must atomically insert extended ORFs without deleting base records."""
+    cat = ORFCatalog(tmp_path / "orf_catalog.sqlite")
+    base_rec = ORFRecord(
+        orf_id="gORF_000001",
+        source_db="genome",
+        contig="chr1",
+        strand="+",
+        genome_start=16,
+        genome_end=48,
+        genome_stop_coord=49,
+        length_nt=33,
+        start_codon="GTG",
+        aa_seq="MKKKKKKKKKK",
+    )
+    ext_rec = ORFRecord(
+        orf_id="gORF_000001_extended_4-48_forward",
+        source_db="genome",
+        contig="chr1",
+        strand="+",
+        genome_start=4,
+        genome_end=48,
+        genome_stop_coord=49,
+        length_nt=45,
+        start_codon="ATG",
+        aa_seq="MAAAVKKKKKKKKKK",
+        is_extended=True,
+        parent_orf_id="gORF_000001",
+    )
+    assert cat.write_records([base_rec], source_db="genome") == 1
+    assert cat.upsert_records([ext_rec], source_db="genome") == 1
+    # Re-upserting is idempotent and preserves base record
+    assert cat.upsert_records([ext_rec], source_db="genome") == 1
+
+    idx = cat.read_index()
+    assert set(idx.keys()) == {"gORF_000001", "gORF_000001_extended_4-48_forward"}
+    assert idx["gORF_000001"].is_extended is False
+    assert idx["gORF_000001"].genome_start == 16
+    assert idx["gORF_000001_extended_4-48_forward"].is_extended is True
+    assert idx["gORF_000001_extended_4-48_forward"].parent_orf_id == "gORF_000001"
+    assert idx["gORF_000001_extended_4-48_forward"].genome_start == 4
+    assert idx["gORF_000001_extended_4-48_forward"].aa_seq == "MAAAVKKKKKKKKKK"
+
+
+@pytest.mark.unit
+def test_results_wrapper_catalog_extended_genome_v2_and_legacy(tmp_path: pathlib.Path):
+    """Catalog-backed ResultsWrapper must report the selected extended ORF (never stale parent
+    orf_id/aa_seq/coordinates) in both v2 canonical and --legacy-columns outputs, whether the
+    extended ORF is already persisted in ORFCatalog or derived on the fly, with zero conflicting
+    scratch columns."""
+    from src.postprocess.extinfo import ExtendedInformation
+    from src.postprocess.resultwrapper import ResultsWrapper
+    from src.sequtils.orflib import AltCodons
+
+    cat_path = tmp_path / "orf_catalog.sqlite"
+    base_rec = ORFRecord(
+        orf_id="gORF_000001",
+        source_db="genome",
+        contig="chr1",
+        strand="+",
+        genome_start=16,
+        genome_end=48,
+        genome_stop_coord=49,
+        length_nt=33,
+        start_codon="GTG",
+        aa_seq="MKKKKKKKKKK",
+    )
+    ORFCatalog(cat_path).write_records([base_rec], source_db="genome")
+
+    # 1. Direct regression for stale orf_id in results_04 when extended ORF is NOT yet in catalog
+    stale_res04 = tmp_path / "stale_results_04.txt"
+    pd.DataFrame([{
+        "SpecFile": "run1.mzML",
+        "ScanNum": 7,
+        "orf_id": "gORF_000001",
+        "aa_seq": "MKKKKKKKKKK",
+        "contig": "chr1",
+        "strand": "+",
+        "genome_start": 16,
+        "genome_end": 48,
+        "Protein": "gORF_000001",
+        "ORF Sequence": "MKKKKKKKKKK",
+        "Genome Coordinates": "16-48",
+        "Extended ORF": "gORF_000001_extended_4-48_forward",
+        "Extended Sequence": "MAAAVKKKKKKKKKK",
+        "Extended Coordinates": "4-48",
+        "Fixed Peptides": "KKKKKKKKKK",
+    }]).to_csv(stale_res04, sep="\t", index=False)
+
+    for legacy_flag in (False, True):
+        out_dir = tmp_path / f"direct_legacy_{legacy_flag}"
+        ResultsWrapper(
+            df=str(stale_res04),
+            folder=str(out_dir),
+            filetype="genome",
+            catalog_path=cat_path,
+            legacy_columns=legacy_flag,
+        ).reformat(pre_validation=True)
+        df_out = pd.read_csv(out_dir / "Results" / "genome_pre_validation_results.txt", sep="\t")
+        assert len(df_out) == 1
+        row = df_out.iloc[0]
+        assert row["orf_id"] == "gORF_000001_extended_4-48_forward"
+        assert row["aa_seq"] == "MAAAVKKKKKKKKKK"
+        assert row["contig"] == "chr1"
+        assert row["strand"] == "+"
+        assert int(row["genome_start"]) == 4
+        assert int(row["genome_end"]) == 48
+        assert int(row["genome_stop_coord"]) == 49
+        assert bool(row["is_extended"]) is True
+        assert row["parent_orf_id"] == "gORF_000001"
+        # No conflicting scratch columns may survive
+        for forbidden in ("Extended ORF", "Extended Sequence", "Extended Coordinates", "Protein", "ORF Sequence"):
+            assert forbidden not in df_out.columns
+        if legacy_flag:
+            assert row["ORF name"] == "gORF_000001_extended_4-48_forward"
+            assert row["Protein sequence"] == "MAAAVKKKKKKKKKK"
+            assert row["Genome Coordinates"] == "4-48"
+        else:
+            assert "ORF name" not in df_out.columns
+            assert "Protein sequence" not in df_out.columns
+            assert "Genome Coordinates" not in df_out.columns
+
+    # 2. End-to-end AltCodons -> ExtendedInformation -> ORFCatalog upsert -> ResultsWrapper
+    genome_fa = tmp_path / "genome.fasta"
+    genome_fa.write_text(">chr1\n" + "CCC" + "ATG" + "GCT" * 3 + "GTG" + "AAA" * 10 + "TAA\n")
+    res02 = tmp_path / "genome_results_02.txt"
+    pd.DataFrame([{
+        "SpecFile": "run1.mzML",
+        "ScanNum": 12,
+        "orf_id": "gORF_000001",
+        "contig": "chr1",
+        "strand": "+",
+        "genome_start": 16,
+        "genome_end": 48,
+        "Protein": "gORF_000001",
+        "Genome Coordinates": "16-48",
+        "ORF Sequence": "MKKKKKKKKKK",
+        "Peptide": "-.KKKKKKKKKK.K",
+        "q-value": 0.001,
+        "posterior_error_prob": 0.001,
+    }]).to_csv(res02, sep="\t", index=False)
+
+    ac = AltCodons(
+        file=str(res02),
+        genome=str(genome_fa),
+        starts=["ATG", "GTG"],
+        stops=["TAA"],
+        maxsize=300,
+        catalog_path=cat_path,
+    )
+    ac.extend_orfs()
+    ac.select_start_codons()
+
+    # Extended selected ORF must now be persisted alongside base record in ORFCatalog
+    persisted_idx = ORFCatalog(cat_path).read_index()
+    assert "gORF_000001" in persisted_idx
+    assert "gORF_000001_extended_4-48_forward" in persisted_idx
+    assert persisted_idx["gORF_000001_extended_4-48_forward"].is_extended is True
+    assert persisted_idx["gORF_000001_extended_4-48_forward"].parent_orf_id == "gORF_000001"
+
+    e2e_dir = tmp_path / "e2e_genome"
+    ext = ExtendedInformation(
+        folder=str(e2e_dir),
+        filetype="genome",
+        alternatives=ac.alternatives,
+        results=ac.df,
+        catalog_path=cat_path,
+    )
+    ext.extract_spectra()
+    assert ext.results["orf_id"].iloc[0] == "gORF_000001_extended_4-48_forward"
+    assert ext.results["aa_seq"].iloc[0] == "MAAAVKKKKKKKKKK"
+    assert int(ext.results["genome_start"].iloc[0]) == 4
+    assert int(ext.results["genome_end"].iloc[0]) == 48
+    assert int(ext.results["genome_stop_coord"].iloc[0]) == 49
+    assert bool(ext.results["is_extended"].iloc[0]) is True
+    assert ext.results["parent_orf_id"].iloc[0] == "gORF_000001"
+
+    res04_path = e2e_dir / "post_perc" / "genome_results_04.txt"
+    ResultsWrapper(
+        df=str(res04_path),
+        folder=str(e2e_dir),
+        filetype="genome",
+        catalog_path=cat_path,
+        legacy_columns=True,
+    ).reformat(pre_validation=True)
+    final_df = pd.read_csv(e2e_dir / "Results" / "genome_pre_validation_results.txt", sep="\t")
+    assert final_df["orf_id"].iloc[0] == final_df["ORF name"].iloc[0] == "gORF_000001_extended_4-48_forward"
+    assert final_df["aa_seq"].iloc[0] == final_df["Protein sequence"].iloc[0] == "MAAAVKKKKKKKKKK"
+    assert final_df["Genome Coordinates"].iloc[0] == "4-48"
+
+
+@pytest.mark.unit
+def test_results_wrapper_catalog_extended_minus_strand_transcript_v2_and_legacy(tmp_path: pathlib.Path):
+    """Catalog-backed ResultsWrapper on a minus-strand extended transcriptome ORF (gene-Rv2535c)
+    must emit true genomic coordinates (2859767-2859871, stop=2859766) AND transcript coordinates
+    (548-652, stop=653), with and without string_dict, in both v2 and --legacy-columns modes."""
+    from types import SimpleNamespace
+
+    from src.postprocess.resultwrapper import ResultsWrapper
+
+    cat_path = tmp_path / "tx_catalog.sqlite"
+    # Minus-strand transcript gene-Rv2535c on NC_000962.3: 2,859,300..2,860,418 (-)
+    # Base ORF: tx 600..652 -> genome: 2860418 - 652 + 1 = 2859767, 2860418 - 600 + 1 = 2859819
+    # Extended ORF: tx 548..652 -> genome: 2860418 - 652 + 1 = 2859767, 2860418 - 548 + 1 = 2859871
+    base_tx = ORFRecord(
+        orf_id="tORF_000001",
+        source_db="transcriptome",
+        contig="NC_000962.3",
+        strand="-",
+        genome_start=2859767,
+        genome_end=2859819,
+        genome_stop_coord=2859766,
+        length_nt=53,
+        start_codon="GTG",
+        aa_seq="MKKKKKKKKKKKKKKKK",
+        transcript_id="gene-Rv2535c",
+        tx_start=600,
+        tx_end=652,
+        tx_stop_coord=653,
+    )
+    ORFCatalog(cat_path).write_records([base_tx], source_db="transcriptome")
+
+    tx_res04 = tmp_path / "transcriptome_results_04.txt"
+    pd.DataFrame([{
+        "SpecFile": "run1.mzML",
+        "ScanNum": 42,
+        "orf_id": "tORF_000001",
+        "aa_seq": "MKKKKKKKKKKKKKKKK",
+        "contig": "NC_000962.3",
+        "strand": "-",
+        "genome_start": 2859767,
+        "genome_end": 2859819,
+        "Protein": "tORF_000001",
+        "Genome Coordinates": "2859767-2859819",
+        "Extended ORF": "tORF_000001_extended_548-652_",
+        "Extended Sequence": "MEXTENDEDSEQKKKKKKKKKKKKKKKK",
+        "Extended Coordinates": "548-652",
+        "Fixed Peptides": "KKKKKKKKKK",
+    }]).to_csv(tx_res04, sep="\t", index=False)
+
+    string_dict = {
+        "gene-Rv2535c": SimpleNamespace(
+            start=2859300, end=2860418, strand="-", chromosome="NC_000962.3"
+        )
+    }
+
+    for use_dict, legacy_flag in ((True, False), (True, True), (False, False), (False, True)):
+        out_dir = tmp_path / f"tx_dict_{use_dict}_legacy_{legacy_flag}"
+        ResultsWrapper(
+            df=str(tx_res04),
+            folder=str(out_dir),
+            filetype="transcriptome",
+            catalog_path=cat_path,
+            legacy_columns=legacy_flag,
+            string_dict=string_dict if use_dict else None,
+        ).reformat(pre_validation=True)
+        df_out = pd.read_csv(out_dir / "Results" / "transcriptome_pre_validation_results.txt", sep="\t")
+        assert len(df_out) == 1
+        row = df_out.iloc[0]
+        assert row["orf_id"] == "tORF_000001_extended_548-652_"
+        assert row["aa_seq"] == "MEXTENDEDSEQKKKKKKKKKKKKKKKK"
+        assert row["contig"] == "NC_000962.3"
+        assert row["strand"] == "-"
+        assert int(row["genome_start"]) == 2859767
+        assert int(row["genome_end"]) == 2859871
+        assert int(row["genome_stop_coord"]) == 2859766
+        assert row["transcript_id"] == "gene-Rv2535c"
+        assert int(row["tx_start"]) == 548
+        assert int(row["tx_end"]) == 652
+        assert int(row["tx_stop_coord"]) == 653
+        assert bool(row["is_extended"]) is True
+        assert row["parent_orf_id"] == "tORF_000001"
+        for forbidden in ("Extended ORF", "Extended Sequence", "Extended Coordinates", "Protein", "ORF Sequence"):
+            assert forbidden not in df_out.columns
+        if legacy_flag:
+            assert row["ORF name"] == "tORF_000001_extended_548-652_"
+            assert row["Protein sequence"] == "MEXTENDEDSEQKKKKKKKKKKKKKKKK"
+            assert row["Genome Coordinates"] == "2859767-2859871"
+            assert row["Transcript Coordinates"] == "548-652"
+        else:
+            assert "ORF name" not in df_out.columns
+            assert "Genome Coordinates" not in df_out.columns
+            assert "Transcript Coordinates" not in df_out.columns
+
 
 

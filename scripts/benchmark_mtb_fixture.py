@@ -279,6 +279,20 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
             "turner99_rna_duplex_proxy_against_mtb_16s_3prime_tail "
             "(free_align.pl absent from git checkout; deterministic across all candidates)"
         ),
+        "caveats": [
+            (
+                "RBS binding energies are computed with a deterministic pure-Python Turner-99 "
+                "nearest-neighbor duplex proxy rather than the external Free2Bind (free_align.pl) "
+                "Perl binary, which is absent from the git checkout; revisit start-priority default "
+                "only after benchmarking with real Free2Bind and ground-truth start-site validation."
+            ),
+            (
+                "Historical transcriptome fixtures (tests/resources/assembled.gtf + transcripts.fasta) "
+                "come from a smaller single-sample assembly than validate/transcriptome_results_04.txt, "
+                "causing 432 coordinate-offset loci to quarantine cleanly and 5 residual unmatched-peptide "
+                "PSM rows to be excluded into unmatched_locus_peptides.tsv."
+            ),
+        ],
         "subsets": {},
     }
 
@@ -412,15 +426,16 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
                 }
                 primary_by_policy[sp] = primary_map
 
-                # Verify peptide containment after Step A + ExtendedInformation
+                # Verify peptide containment after Step A + ExtendedInformation (against both aa_seq and Extended Sequence)
                 ext = ExtendedInformation(alternatives=ac_run.alternatives, results=df_in)
                 ext.extract_spectra()
                 out_df = ext.results
+                seq_col = "aa_seq" if "aa_seq" in out_df.columns else "Extended Sequence"
                 miss_exact = sum(
                     1
                     for fp, es in zip(
                         out_df["Fixed Peptides"].astype(str),
-                        out_df["Extended Sequence"].astype(str),
+                        out_df[seq_col].astype(str),
                     )
                     if fp not in es
                 )
@@ -428,7 +443,7 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
                     1
                     for fp, es in zip(
                         out_df["Fixed Peptides"].astype(str),
-                        out_df["Extended Sequence"].astype(str),
+                        out_df[seq_col].astype(str),
                     )
                     if fp not in es and fp[1:] not in es
                 )
@@ -438,7 +453,7 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
                     1
                     for fp, es in zip(
                         non_conflict_df["Fixed Peptides"].astype(str),
-                        non_conflict_df["Extended Sequence"].astype(str),
+                        non_conflict_df[seq_col].astype(str),
                     )
                     if fp not in es
                 )
@@ -446,7 +461,7 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
                     1
                     for fp, es in zip(
                         non_conflict_df["Fixed Peptides"].astype(str),
-                        non_conflict_df["Extended Sequence"].astype(str),
+                        non_conflict_df[seq_col].astype(str),
                     )
                     if fp not in es and fp[1:] not in es
                 )
@@ -459,6 +474,7 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
                     "valid_rbs_loci_count": summ.valid_rbs_loci_count,
                     "start_codon_counts": dict(sorted(codon_counts.items())),
                     "output_psm_rows": len(out_df),
+                    "excluded_unmatched_psm_rows": ext.excluded_unmatched_psm_rows,
                     "psm_missing_fixed_pep_exact": miss_exact,
                     "psm_missing_fixed_pep_non_nterm": miss_non_nterm,
                     "non_conflict_psm_missing_fixed_pep_exact": nc_miss_exact,
@@ -491,12 +507,27 @@ def benchmark_meth09_policies(loader: FixtureLoader) -> dict:
                     start_priority="published_atg_len_only", dual_start_policy=dp
                 )
                 summ = ac_run.summary_record
+                ext_dp = ExtendedInformation(alternatives=ac_run.alternatives, results=df_in)
+                ext_dp.extract_spectra()
+                dp_df = ext_dp.results
+                dp_seq_col = "aa_seq" if "aa_seq" in dp_df.columns else "Extended Sequence"
+                dp_miss_exact = sum(
+                    1
+                    for fp, es in zip(
+                        dp_df["Fixed Peptides"].astype(str),
+                        dp_df[dp_seq_col].astype(str),
+                    )
+                    if fp not in es
+                )
                 dual_policy_stats[dp] = {
                     "unique_loci_count": summ.unique_loci_count,
                     "proteoform_count": summ.proteoform_count,
                     "unique_aa_seq_count": summ.unique_aa_seq_count,
                     "dual_start_conflict_loci": summ.dual_start_conflict_loci,
                     "quarantined_loci": len(ac_run.quarantined_loci),
+                    "output_psm_rows": len(dp_df),
+                    "excluded_unmatched_psm_rows": ext_dp.excluded_unmatched_psm_rows,
+                    "psm_missing_fixed_pep_exact": dp_miss_exact,
                 }
 
             subset_entry: dict = {
