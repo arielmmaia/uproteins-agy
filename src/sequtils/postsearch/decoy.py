@@ -141,8 +141,7 @@ class DecoyVoid(object):
         gorfs.insert(10, "Subset", gorf_type)
         torfs.insert(10, "Subset", torf_type)
         borfs.insert(10, "Subset", borf_type)
-        df = gorfs.append(torfs)
-        df = df.append(borfs)
+        df = pd.concat([gorfs, torfs, borfs], ignore_index=True)
         df.to_csv(f'{output}.xls', sep='\t', index=False)
 
     def __remove_orfs(self):
