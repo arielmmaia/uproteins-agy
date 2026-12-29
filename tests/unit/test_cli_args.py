@@ -100,7 +100,6 @@ def test_phase1_provisional_defaults_and_fdr_groups(tmp_path: pathlib.Path, tmp_
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-18C4 (Phase 4): validate_assembly does not reject mismatched reads1/reads2 lengths")
 def test_paired_reads_length_mismatch(tmp_path: pathlib.Path):
     """BUG-18C4: validate_assembly in src/cli/validators.py must fail when
     len(reads1) != len(reads2)."""

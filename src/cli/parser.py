@@ -102,8 +102,16 @@ _assembly_parser.add_argument(
 )
 _assembly_parser.add_argument(
     "--threads",
-    help="Number of threads for samtools and stringtie to use.",
+    help="Number of threads for hisat2, samtools, and stringtie to use.",
     type=_types.PositiveInt
+)
+_assembly_parser.add_argument(
+    "--allow-splicing",
+    dest="allow_splicing",
+    action="store_true",
+    default=False,
+    help="Allow spliced alignments in HISAT2 (METH-05). By default, "
+    "--no-spliced-alignment is passed for prokaryotic genomes."
 )
 _assembly_parser.add_argument(
     '--memory',
