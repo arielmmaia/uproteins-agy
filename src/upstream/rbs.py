@@ -44,23 +44,29 @@ class SDInspection(object):
         self.tORFs = {}
         self.testing = testing
         self.__get_transcripts(transcriptome_gff, assembly=transcripts)
-        self.rRNA = self.__get_sequences(args.rrna)[::-1][:13]  # one of the RNA strings must be 3'-5'.
+        self.rRNA_seqs = self.__get_sequences(args.rrna)
+        self.rRNA_tails = {rid: seq[::-1][:13] for rid, seq in self.rRNA_seqs.items()}
+        self.rRNA = next(iter(self.rRNA_tails.values())) if self.rRNA_tails else ""
         self.filetype = filetype
         self.folder = folder
-        # self.results = pd.read_csv(f'{folder}/post_perc/{filetype}_results_02.txt', sep='\t')
-        # self.coordinates = self.results["Genome Coordinates"].tolist()
-        # self.entries = self.results["Protein"].tolist()
-        self.genome = self.__get_sequences(args.genome)
-        # self.upstreamSequences = self.__extract_upstream()
+        self.genome_seqs = self.__get_sequences(args.genome)
+        self.genome = next(iter(self.genome_seqs.values())) if self.genome_seqs else ""
         self.pyPath = sys.path[0]
         self.freeAlignPath = f'{self.pyPath}/dependencies/free2bind/free_align.pl'
 
         self.alternatives = alternatives
         self.alternatives = self.__extract_upstream()
 
-    # def __check_testing(self):
-    #     if self.testing:
-    #         self.
+    def _resolve_genome_seq(self, orf) -> str:
+        """Resolve exact contig sequence for an ORF from multi-contig genome FASTA (BUG-15)."""
+        chrom = getattr(orf, "chromosome", None)
+        if chrom is not None and str(chrom) in self.genome_seqs:
+            return self.genome_seqs[str(chrom)]
+        name = str(getattr(orf, "name", "") or "")
+        for contig_id, seq in self.genome_seqs.items():
+            if f"_{contig_id}_" in name or name.startswith(f"gORF_{contig_id}_") or name.startswith(f"ORF_{contig_id}_"):
+                return seq
+        return self.genome
 
     def __get_transcripts(self, transcriptome_gff, assembly):
         """
@@ -75,7 +81,6 @@ class SDInspection(object):
             torfs = gff.get_dict()
             sequences = TranscriptExtractor(assembly=assembly)
             transcripts = sequences.get_transcripts()
-                        # self.transcripts = transcripts
             for i in torfs:
                 orf = torfs[i]
                 if 'gene' in orf.name:
@@ -84,17 +89,16 @@ class SDInspection(object):
                     name = orf.name[4:]
                 else:
                     splat = orf.name.split(".")
-                    # name = f'{splat[0]}.{splat[1]}'
                     name = '.'.join(splat[:2])
                 orf.transcript = transcripts[name]
                 self.tORFs[orf.name] = orf
         return self
 
     @staticmethod
-    def __get_sequences(fasta):
+    def __get_sequences(fasta) -> dict[str, str]:
+        """Load all FASTA records keyed by record.id without truncating to the first record (BUG-15)."""
         records = SeqIO.parse(fasta, 'fasta')
-        seqs = [str(record.seq) for record in records][0]
-        return seqs
+        return {str(record.id): str(record.seq) for record in records}
 
     def __extract_upstream_old(self):
         """
@@ -111,7 +115,6 @@ class SDInspection(object):
             elif 'reverse' in entry:
                 start = int(splat_coords[1])
                 upstream = self.__complement(self.genome[start: start+22][::-1])
-                # print(coords, upstream)
                 upstream_seqs.append(upstream)
         return upstream_seqs
 
@@ -122,16 +125,11 @@ class SDInspection(object):
         """
         upstream_seqs = {}
         for stop in self.alternatives:
-            # print(stop)
-            # print(self.alternatives[stop])
-            # print([alt.name for alt in self.alternatives[stop]])
-            # print(self.alternatives[stop])
             for alt in self.alternatives[stop]:
-                # if alt.name != "Discard":
-                    # print(alt.name, alt.strand, alt.start)
+                contig_seq = self._resolve_genome_seq(alt)
                 if alt.strand == 'forward':
                     if self.subset == "Genome":
-                        upstream = self.genome[alt.start-22: alt.start]
+                        upstream = contig_seq[alt.start-22: alt.start]
                     else:
                         if alt.start-22 > 0:
                             upstream = alt.transcript[alt.start-22: alt.start]
@@ -139,7 +137,7 @@ class SDInspection(object):
                             upstream = ''
                     alt.upstream = upstream
                 elif alt.strand == 'reverse':
-                    upstream = self.__complement(self.genome[alt.start: alt.start+22][::-1])
+                    upstream = self.__complement(contig_seq[alt.start: alt.start+22][::-1])
                     alt.upstream = upstream
                 if self.subset == 'Genome':
                     if str(alt.end) not in upstream_seqs:

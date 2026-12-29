@@ -17,65 +17,32 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+import csv
 import os
-import sys
-from Bio import SeqIO
+import pathlib
 
 
-class Decoy(object):
-    def __init__(self, db, db_type):
-        self.df = db
-        self.seqs, self.entries = self.__get_seqs()
-        self.reversed = []
-        self.type = db_type
-        self.__create_dir()
-        self.path = sys.path[0]
-
-    def __create_dir(self):
-        if not os.path.exists(f"{self.type}/Percolator"):
-            cmd_dir = f'mkdir {self.type}/Percolator'
-            os.system(cmd_dir)
-
-    def __get_seqs(self):
-        seqs = []
-        entries = []
-        records = SeqIO.parse(self.df, 'fasta')
-        for record in records:
-            seqs.append(record.seq)
-            entries.append(str(record.description))
-        return seqs, entries
-
-    def reverse_sequences(self):
-        """ Reverses the amino acid sequence of a protein, except for the aa in the c-terminal. """
-        for seq in self.seqs:
-            # cterminus = seq[len(seq)-1]
-            to_reverse = seq[:-1]
-            reversed = to_reverse[::-1]
-            # reversed += cterminus
-            self.reversed.append(reversed)
-        return self
-
-    def add_contaminants(self):
-        seqs = []
-        records = SeqIO.parse(f'{self.path}/seqlib/contaminants.txt', 'fasta')
-        for record in records:
-            seqs.append(f">{record.id}\n{record.seq}\n")
-        return seqs
-
-    def to_fasta(self):
-        out = []
-        for i in range(len(self.reversed)):
-            string = f">decoy_{self.entries[i]}\n{self.reversed[i]}\n"
-            out.append(string)
-        seqs = self.add_contaminants()
-        for seq in seqs:
-            to_add = seq.replace("B", "")
-            to_add = to_add.replace("X", "")
-            to_add = to_add.replace("Z", "")
-            out.append(to_add)
-        with open(f"{self.type}/Percolator/{self.type}_decoy.fasta", 'w') as fa:
-            fa.writelines(out)
-        return self
+def load_fdr_groups(group_manifest: str | pathlib.Path) -> dict[str, list[str]]:
+    """Parse an optional ``--fdr-group`` TSV/CSV mapping MS run stems to FDR groups (METH-11)."""
+    path = pathlib.Path(group_manifest)
+    delim = "\t" if path.suffix.lower() in (".tsv", ".txt") else ","
+    groups: dict[str, list[str]] = {}
+    with path.open(newline="") as fh:
+        reader = csv.reader(fh, delimiter=delim)
+        rows = [r for r in reader if r and not r[0].strip().startswith("#")]
+    if not rows:
+        return groups
+    start_idx = 0
+    header = [c.strip().lower() for c in rows[0]]
+    if len(header) >= 2 and header[0] in ("file", "filename", "sample", "specfile", "run") and header[1] in ("group", "fdr_group", "condition"):
+        start_idx = 1
+    for row in rows[start_idx:]:
+        if len(row) < 2:
+            continue
+        fname, grp = row[0].strip(), row[1].strip()
+        if fname and grp:
+            groups.setdefault(grp, []).append(fname)
+    return groups
 
 
 class PercolatorProcessing(object):
@@ -110,7 +77,7 @@ class PercolatorProcessing(object):
         method. """
         msgf2pin_path = "msgf2pin"
         if self.args is not None:
-            if self.args.msgf2pin_path is not None:
+            if getattr(self.args, "msgf2pin_path", None) is not None:
                 msgf2pin_path = self.args.msgf2pin_path
         if not os.path.exists(f"{self.folder}/Percolator"):
             cmd_dir = f'mkdir {self.folder}/Percolator'
@@ -124,15 +91,18 @@ class PercolatorProcessing(object):
         """ Runs percolator on the converted mzid files. """
         perc_path = "percolator"
         enz = "trypsinp"
+        search_input = "separate"
         folder = f"{self.folder}/Percolator"
         if self.args is not None:
-            if self.args.enzyme is not None:
+            if getattr(self.args, "enzyme", None) is not None:
                 enz = self.args.enzyme
-            if self.args.percolator_path is not None:
+            if getattr(self.args, "percolator_path", None) is not None:
                 perc_path = self.args.percolator_path
+            if getattr(self.args, "search_input", None) is not None:
+                search_input = self.args.search_input
         cmd_perc = f'{perc_path} -X {self.folder}/Percolator/{self.filetype}_percolator_out.xml --tab-out ' \
                    f'{folder}/comp_features.txt -w {folder}/feature_weights.txt -v 3 -r {folder}/{self.filetype}_pep_results.txt -m ' \
-                   f'{folder}/{self.filetype}_results_psm.txt --search-input separate --results-proteins {folder}/{self.filetype}_protein_results.txt' \
+                   f'{folder}/{self.filetype}_results_psm.txt --search-input {search_input} --results-proteins {folder}/{self.filetype}_protein_results.txt' \
                    f' --protein-enzyme {enz} --protein-report-duplicates --protein-report-fragments ' \
                    f'--spectral-counting-fdr 0.01 -Y -P decoy_ --picked-protein auto {folder}/{self.folder}_pin.txt'
         os.system(cmd_perc)

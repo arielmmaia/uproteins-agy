@@ -63,31 +63,46 @@ def test_exact_joins_no_regex():
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-14A (Phase 1): TSVConverter converts decoy .mzid files too")
-def test_tsv_converter_target_only():
-    """BUG-14A: TSVConverter.convert_files must exclude decoy .mzid files."""
-    src_code = inspect.getsource(TSVConverter.convert_files)
-    assert "decoy" in src_code.lower(), "TSVConverter does not exclude decoy .mzid files"
+def test_tsv_converter_target_only(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """BUG-14A: TSVConverter.convert_files must convert ONLY target .mzid files (excluding
+    _decoy.mzid, decoy_*.mzid, and .tsv) without misclassifying target runs like my_decoy_control.mzid."""
+    assert TSVConverter.is_target_mzid("run1.mzid") is True
+    assert TSVConverter.is_target_mzid("my_decoy_control.mzid") is True
+    assert TSVConverter.is_target_mzid("run1.mzML_decoy.mzid") is False
+    assert TSVConverter.is_target_mzid("decoy_run1.mzid") is False
+    assert TSVConverter.is_target_mzid("run1.mzid.tsv") is False
+
+    (tmp_path / "run1.mzid").write_text("")
+    (tmp_path / "run1.mzML_decoy.mzid").write_text("")
+    (tmp_path / "run1.mzid.tsv").write_text("")
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr("subprocess.run", lambda cmd, check=True: calls.append(cmd))
+    TSVConverter(str(tmp_path)).convert_files()
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("-i") + 1].endswith("run1.mzid")
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-14B (Phase 1): LinkData uses brittle SII/pos1-5 parsing and capitalized 'Decoy' filter")
 def test_linkdata_exact_join(tmp_path: pathlib.Path):
-    """BUG-14B: LinkData must recover SpecFile even with extra DB tokens in PSMId
-    and filter lowercase decoy_ entries rather than only capital 'Decoy'."""
+    """BUG-14B: LinkData must recover SpecFile with extra DB tokens in PSMId, filter
+    lowercase decoy_ entries, preserve extra MS-GF+ columns, and join on normalized peptide."""
     perc_tsv = tmp_path / "utps.tsv"
     perc_tsv.write_text(
         "PSMId\tscore\tq-value\tposterior_error_prob\tpeptide\tproteinIds\n"
-        "sample1_genome_database_SII_96_1_96_2_1\t5.0\t0.001\t0.001\tR.PEPTIDEK.G\tgORF_1\n"
+        "sample1_genome_database_SII_96_1_96_2_1\t5.0\t0.001\t0.001\tR.PEPC+57.021TIDEK.G\tgORF_1\n"
     )
     msgf_tsv = tmp_path / "msgf.tsv"
     msgf_tsv.write_text(
-        "#SpecFile\tSpecID\tScanNum\tFragMethod\tPrecursor\tIsotopeError\tPrecursorError(ppm)\tCharge\tPeptide\tProtein\tDeNovoScore\tMSGFScore\tSpecEValue\tEValue\n"
-        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tPEPTIDEK\tgORF_1(pre=R,post=G)\t80\t70\t1e-10\t1e-5\n"
-        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tPEPTIDEK\tdecoy_gORF_1(pre=R,post=G)\t80\t70\t1e-10\t1e-5\n"
+        "#SpecFile\tSpecID\tScanNum\tFragMethod\tPrecursor\tIsotopeError\tPrecursorError(ppm)\tCharge\tPeptide\tProtein\tDeNovoScore\tMSGFScore\tSpecEValue\tEValue\tQValue\tPepQValue\n"
+        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tPEPC+57.021TIDEK\tgORF_1(pre=R,post=G)\t80\t70\t1e-10\t1e-5\t0.001\t0.001\n"
+        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tWRONGPEP\tgORF_2(pre=R,post=G)\t80\t70\t1e-10\t1e-5\t0.001\t0.001\n"
+        "sample1.mzML\tcontrollerType=0 scan=96\t96\tCID\t500.0\t0\t1.0\t2\tPEPC+57.021TIDEK\tdecoy_gORF_1(pre=R,post=G)\t80\t70\t1e-10\t1e-5\t0.001\t0.001\n"
     )
     out = tmp_path / "linked"
-    LinkData(str(perc_tsv), str(msgf_tsv)).filter_msgf(str(out))
+    LinkData(str(msgf_tsv), str(perc_tsv)).filter_msgf(str(out))
     linked = pd.read_csv(f"{out}.tsv", sep="\t")
     assert len(linked) == 1, f"Expected 1 target row in linked.tsv, got {len(linked)}"
-    assert not linked["Protein"].str.contains("decoy_").any()
+    assert "QValue" in linked.columns
+    assert not linked["Protein"].str.contains("decoy", case=False).any()
+    assert linked["Protein"].iloc[0] == "gORF_1(pre=R,post=G)"

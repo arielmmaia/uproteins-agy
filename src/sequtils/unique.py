@@ -23,46 +23,55 @@ from .postsearch import Peptide
 
 
 class PercolatorUTP(object):
-    def __init__(self, coord_df=None, pep=0.01, qvalue=0.05):
+    def __init__(self, coord_df=None, pep=1.0, qvalue=0.01):
         """ 'coord_df' must be a data frame created by get_coords() method from either GenomeCoordinates or
         GenomeCoordinatesRNA classes. """
         self.df = pd.read_csv(coord_df, sep="\t")
-        self.df = self.df[self.df["Genome Coordinates"].str.contains('not found') == False]
-        self.df = self.df[self.df["proteinIds"].str.contains('ORF')]
-        self.df = self.df[self.df["Genome Coordinates"] != "Genome Coordinates"]
-        # self.df = self.df[self.df["q-value"]]
-        # self.df = self.df[""]
-        self.df = self.df[(self.df["q-value"] < qvalue) & (self.df["posterior_error_prob"] < pep)]
-        # self.df = self.df[self.df["posterior_error_prob"] <= 0.01]
-        # self.df = self.df[self.df["proteinIds"].str.contains('lcl|') == False]
-        self.df = self.df[self.df["proteinIds"].str.contains("|", regex=False) == False]
-        self.df = self.df[self.df["proteinIds"].str.contains('Decoy', regex=False) == False]
-        self.coordinates = self.df["Genome Coordinates"].tolist()
-        self.peptides = self.df["peptide"].tolist()
+        if not self.df.empty:
+            self.df = self.df[self.df["Genome Coordinates"].astype(str).str.contains("not found", na=False) == False]
+            self.df = self.df[self.df["proteinIds"].astype(str).str.contains("ORF", na=False)]
+            self.df = self.df[self.df["Genome Coordinates"].astype(str) != "Genome Coordinates"]
+            self.df = self.df[
+                self.df["proteinIds"].astype(str).str.contains("_ANNO|_CONTAM|decoy_", case=False, na=False) == False
+            ]
+            if "q-value" in self.df.columns:
+                q_num = pd.to_numeric(self.df["q-value"], errors="coerce")
+                self.df = self.df[q_num <= float(qvalue)]
+            if "posterior_error_prob" in self.df.columns:
+                pep_num = pd.to_numeric(self.df["posterior_error_prob"], errors="coerce")
+                self.df = self.df[pep_num <= float(pep)]
+        self.coordinates = self.df["Genome Coordinates"].tolist() if not self.df.empty else []
+        self.peptides = self.df["peptide"].tolist() if not self.df.empty else []
         self.unique = []
 
     def get_utps(self):
+        self.unique = []
         for pepseq, coords in zip(self.peptides, self.coordinates):
-            coordinates = coords.split(",")
+            coordinates = [c.strip() for c in str(coords).split(",") if "-" in c]
             peptide = Peptide(pepseq)
-            if len(coordinates) < 10:
-                for i in coordinates:
-                    start = i.split("-")[0]
-                    end = i.split("-")[1]
-                    peptide.add_spec(start, end)
+            if 0 < len(coordinates) < 10:
+                for coord_str in coordinates:
+                    parts = coord_str.split("-")
+                    s, e = int(parts[0]), int(parts[1])
+                    lo, hi = (s, e) if s <= e else (e, s)
+                    peptide.add_spec(lo, hi)
                     peptide.check_loci()
-                # self.unique.append(peptide.unique)
-                self.unique.append(True)
-
+                self.unique.append(bool(peptide.unique))
             else:
                 self.unique.append(False)
         return self
 
     def save_table(self, output='unique_peptides', keep='all'):
-        self.df.insert(6, "Unique Peptide", self.unique)
+        out_df = self.df.copy()
+        if "Unique Peptide" in out_df.columns:
+            out_df["Unique Peptide"] = self.unique
+        else:
+            insert_idx = min(6, len(out_df.columns))
+            out_df.insert(insert_idx, "Unique Peptide", self.unique)
         if keep == 'unique':
-            self.df = self.df[self.df["Unique Peptide"] == True]
-        self.df.to_csv(f'{output}.txt', sep="\t", index=False)
+            out_df = out_df[out_df["Unique Peptide"] == True]
+        self.df = out_df
+        out_df.to_csv(f'{output}.txt', sep="\t", index=False)
         return self
 
 

@@ -34,9 +34,11 @@ class ResultsWrapper(object):
 
     def __get_orf_names(self):
         new_names = []
-        not_extended = self.df["Protein"].tolist()
-        for orf in not_extended:
-            new = '_'.join(orf.split("_")[:-2]).replace('__', '_')
+        source_col = "Extended ORF" if "Extended ORF" in self.df.columns else "Protein"
+        selected = self.df[source_col].tolist()
+        for orf in selected:
+            parts = str(orf).split("_")
+            new = '_'.join(parts[:-2]).replace('__', '_') if len(parts) > 2 else str(orf)
             new_names.append(new)
         return new_names
 

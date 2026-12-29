@@ -3,7 +3,7 @@
 
 """Tier 1 unit tests for transcriptome-to-genome coordinate projection and ORF ID stability.
 
-Tickets covered: BUG-08A, BUG-08B, BUG-13A, BUG-13B.
+Tickets covered: BUG-08A (Phase 2), BUG-08B (Phase 2), BUG-13A (Phase 1), BUG-13B (Phase 1).
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 
 from src.postprocess.resultwrapper import ResultsWrapper
-from src.sequtils.frame_translation import FrameTranslator
+from src.sequtils.frame_translation import GenomeTranslator
 from src.sequtils.locus import GenomeCoordinatesRNA, StringTieGFF
 from tests.fixtures.synthetic import SyntheticWorkspace
 
@@ -46,7 +46,6 @@ def test_wrapper_keeps_genomic_coords(tmp_path: pathlib.Path):
     """BUG-08B: ResultsWrapper.reformat() must preserve true genomic coordinates
     rather than replacing them with transcript-local Extended Coordinates."""
     inp = tmp_path / "trans_04.tsv"
-    out = tmp_path / "trans_final.tsv"
     df = pd.DataFrame([{
         "SpecFile": "run1.mzML", "SpecID": "scan=1", "ScanNum": 1,
         "Extended ORF": "tORF_gene-Rv2975a_80936_52-192_",
@@ -61,38 +60,34 @@ def test_wrapper_keeps_genomic_coords(tmp_path: pathlib.Path):
         "Protein": "tORF_gene-Rv2975a_80936_52-192_",
     }])
     df.to_csv(inp, sep="\t", index=False)
-    ResultsWrapper(str(inp), str(out)).reformat().save()
-    res = pd.read_csv(out, sep="\t")
+    ResultsWrapper(df=str(inp), folder=str(tmp_path), filetype="transcriptome").reformat(pre_validation=True)
+    res = pd.read_csv(tmp_path / "Results" / "transcriptome_pre_validation_results.txt", sep="\t")
     assert res["Genome Coordinates"].iloc[0] == "3331905-3332045"
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-13A (Phase 1): FrameTranslator resets orf_number=0 on reverse strand causing +/- gORF_1 collision")
 def test_unique_ids_across_strands(tmp_path: pathlib.Path):
     """BUG-13A: Forward and reverse ORFs must receive globally unique ORF IDs
-    so stripping coordinates/strand cannot merge unrelated opposite-strand genes."""
+    across both strands and all contigs so stripping coordinates/strand cannot collide."""
     fa = tmp_path / "dual_strand.fasta"
-    # Forward ORF (1..33) + reverse ORF (36..4)
-    fa.write_text(">chr1\n" + "ATG" + "AAA" * 10 + "TAA" + "TTATTT" + "CCC" * 10 + "CAT\n")
-    ft = FrameTranslator(
-        genome=str(fa), starts=["ATG"], stops=["TAA", "TAG", "TGA"],
-        minsize=30, maxsize=300,
-    )
-    ft.six_frame_translation()
-    # Extract base IDs (before coordinates/strand)
-    base_ids = [name.split("_")[0] + "_" + name.split("_")[2] for name in ft.orfs]
-    assert len(base_ids) == len(set(base_ids)), f"Colliding ORF IDs across strands: {ft.orfs}"
+    # Forward ORF (ATG + 10*AAA + TAA) + reverse ORF (TTA + 10*GGG + CAT -> revcomp ATG + 10*CCC + TAA)
+    fa.write_text(">chr1\n" + "ATG" + "AAA" * 10 + "TAA" + "TTA" + "GGG" * 10 + "CAT\n")
+    gt = GenomeTranslator(sequence=str(fa), form="fasta", minsize=30, maxsize=300)
+    orfs = list(gt.parse_frames(starts=["ATG"], stops=["TAA", "TAG", "TGA"], seqtype="aa", entry="full"))
+    strands = {o.strand for o in orfs}
+    assert strands == {"forward", "reverse"}, f"Expected ORFs on both strands, got {strands}"
+    names = [o.name for o in orfs]
+    assert len(names) == len(set(names)), f"Colliding ORF names across strands: {names}"
+    assert all("chr1" in n for n in names)
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-13B (Phase 1): ResultsWrapper builds ORF name from pre-extension Protein instead of Extended ORF")
 def test_name_matches_selected_orf(tmp_path: pathlib.Path):
     """BUG-13B: Final ORF name must match the selected Extended ORF, not pre-extension Protein."""
     inp = tmp_path / "genome_04.tsv"
-    out = tmp_path / "genome_final.tsv"
     df = pd.DataFrame([{
         "SpecFile": "run1.mzML", "SpecID": "scan=1", "ScanNum": 1,
-        "Extended ORF": "gORF__200_55-96_forward",
+        "Extended ORF": "gORF_chr1_200_55-96_forward",
         "Extended Sequence": "MAAAALLLLLLLL", "Free Energy": -6.0,
         "Shine Dalgarno": "Present. Strong binding.",
         "Extended Coordinates": "55-96", "FragMethod": "CID", "Precursor": 500.0,
@@ -101,9 +96,11 @@ def test_name_matches_selected_orf(tmp_path: pathlib.Path):
         "Peptide": "LLLLLLLL", "DeNovoScore": 80, "MSGFScore": 70,
         "SpecEValue": 1e-10, "EValue": 1e-5,
         "Genome Coordinates": "70-96",
-        "Protein": "gORF__101_70-96_forward",
+        "Protein": "gORF_chr1_101_70-96_forward",
     }])
     df.to_csv(inp, sep="\t", index=False)
-    ResultsWrapper(str(inp), str(out)).reformat().save()
-    res = pd.read_csv(out, sep="\t")
-    assert "200" in str(res["ORF name"].iloc[0]), f"Expected selected Extended ORF 200, got {res['ORF name'].iloc[0]}"
+    ResultsWrapper(df=str(inp), folder=str(tmp_path), filetype="genome").reformat(pre_validation=True)
+    res = pd.read_csv(tmp_path / "Results" / "genome_pre_validation_results.txt", sep="\t")
+    assert res["ORF name"].iloc[0] == "gORF_chr1_200", (
+        f"Expected selected Extended ORF name 'gORF_chr1_200', got {res['ORF name'].iloc[0]!r}"
+    )

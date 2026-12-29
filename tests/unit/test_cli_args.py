@@ -39,10 +39,9 @@ def test_no_circular_import_and_lazy_matplotlib():
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-03C (Phase 1): --pep lacks type=float and main.py ignores args.qvalue")
 def test_qvalue_and_pep(tmp_path: pathlib.Path, tmp_file: pathlib.Path):
     """BUG-03C: --pep must parse user values as float and main.py must propagate
-    args.qvalue into PostMSPipeline."""
+    args.qvalue and args.pep into PostMSPipeline."""
     parser, _ = cli.get_parsers()
     args = parser.parse_args([
         "postms",
@@ -54,10 +53,47 @@ def test_qvalue_and_pep(tmp_path: pathlib.Path, tmp_file: pathlib.Path):
         "--pep", "0.05",
     ])
     assert isinstance(args.pep, float) and args.pep == pytest.approx(0.05)
+    assert isinstance(args.qvalue, float) and args.qvalue == pytest.approx(0.005)
 
     import src.main as main_mod
     main_src = inspect.getsource(main_mod.run_workflow)
     assert "qvalue=args.qvalue" in main_src, "main.py does not pass args.qvalue to PostMSPipeline"
+    assert "pep=args.pep" in main_src, "main.py does not pass args.pep to PostMSPipeline"
+
+
+@pytest.mark.unit
+def test_phase1_provisional_defaults_and_fdr_groups(tmp_path: pathlib.Path, tmp_file: pathlib.Path):
+    """Verify approved v3.6 provisional defaults (METH-01, METH-03, METH-08, METH-10, METH-11)."""
+    from src.postprocess.percolator import load_fdr_groups
+
+    parser, _ = cli.get_parsers()
+    db_args = parser.parse_args([
+        "database",
+        "--outdir", str(tmp_path),
+        "--genome", str(tmp_file),
+        "--proteome", str(tmp_file),
+    ])
+    assert db_args.maxsize == 1_000_000
+    assert db_args.dedup_annotated is False
+    assert db_args.drop_ambiguous_contaminants is False
+    assert len(db_args.starts) == 7
+
+    pms_args = parser.parse_args([
+        "postms",
+        "--outdir", str(tmp_path),
+        "--genome", str(tmp_file),
+        "--proteome", str(tmp_file),
+    ])
+    assert pms_args.fdr_mode == "global"
+    assert pms_args.search_input == "separate"
+    assert pms_args.fdr_group is None
+    assert pms_args.legacy_columns is False
+    assert isinstance(pms_args.pep, float) and pms_args.pep == 1.0
+
+    grp_file = tmp_path / "groups.tsv"
+    grp_file.write_text("file\tgroup\nrun1.mzML\tcondA\nrun2.mzML\tcondA\nrun3.mzML\tcondB\n")
+    groups = load_fdr_groups(grp_file)
+    assert groups == {"condA": ["run1.mzML", "run2.mzML"], "condB": ["run3.mzML"]}
 
 
 @pytest.mark.unit

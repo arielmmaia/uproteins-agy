@@ -24,21 +24,51 @@ from tests.fixtures.synthetic import SyntheticWorkspace
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-15 (Phase 1): Genome DB omits entry='full' and AltCodons/SDInspection hardcode [0]")
-def test_multi_contig_and_multi_rrna():
-    """BUG-15: Genome database translation must retain contig IDs (entry='full')
-    and downstream AltCodons/SDInspection must not hardcode [0]."""
-    db_src = inspect.getsource(DBDriver.translate)
+def test_multi_contig_and_multi_rrna(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """BUG-15: Genome database translation must retain contig IDs (entry='full'),
+    and downstream AltCodons/SDInspection must resolve per-contig sequences and all rRNA records."""
+    from argparse import Namespace
+    from src.schema import ORFCatalog
     from src.upstream.rbs import SDInspection
-    rbs_src = inspect.getsource(SDInspection._SDInspection__get_sequences)
-    assert "[0]" not in rbs_src, "SDInspection.__get_sequences still hardcodes [0]"
-    assert "entry='full'" in db_src.split("six_frame_translation")[0]
+
+    monkeypatch.chdir(tmp_path)
+    genome_fa = tmp_path / "multi.fa"
+    genome_fa.write_text(
+        ">chr1\n" + "C" * 25 + "ATG" + "AAA" * 10 + "TAA\n"
+        ">plasmidA\n" + "G" * 25 + "ATG" + "CCC" * 10 + "TAA\n"
+    )
+    rrna_fa = tmp_path / "multi_rrna.fa"
+    rrna_fa.write_text(">16S_a\nAGAAAGGAGGTGATCCAGCCGCACCTTCC\n>16S_b\nTTTTAAAGGAGGTGATCCAGCCGCACCTT\n")
+
+    args = Namespace(
+        genome=str(genome_fa),
+        transcriptome=False,
+        minsize=30,
+        maxsize=300,
+        starts=["ATG"],
+        stops=["TAA", "TAG", "TGA"],
+        rrna=str(rrna_fa),
+    )
+    DBDriver(args).translate()
+    orfs_text = (tmp_path / "genome_ORFs.fasta").read_text()
+    assert "chr1" in orfs_text and "plasmidA" in orfs_text
+
+    catalog_recs = ORFCatalog(tmp_path / "orf_catalog.sqlite").read_records()
+    assert {r.contig for r in catalog_recs} == {"chr1", "plasmidA"}
+
+    # Verify SDInspection loads ALL contigs and ALL rRNAs and picks plasmidA's upstream 'G's (not chr1's 'C's)
+    o_plasmid = ORF(name="gORF_plasmidA_2_26-58_forward", start=26, end=58, strand="forward", seq="MPPPPPPPPPP", chromosome="plasmidA")
+    sd = SDInspection(args, "genome", "Genome", {"58": ORFCollection().add_orfs([o_plasmid])})
+    assert set(sd.genome_seqs.keys()) == {"chr1", "plasmidA"}
+    assert set(sd.rRNA_seqs.keys()) == {"16S_a", "16S_b"}
+    assert "GGGGGGGGGG" in sd.alternatives["58"].orfs[0].upstream
+    assert "[0]" not in inspect.getsource(SDInspection._SDInspection__get_sequences)
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-16B (Phase 1): mark_annotated() duplicates record ID in FASTA header (>P12345_ANNO P12345 ...)")
 def test_mark_annotated_headers(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """BUG-16B: mark_annotated() must tag ID with _ANNO without duplicating the ID token."""
+    """BUG-16B: mark_annotated() must tag ID with _ANNO without duplicating the ID token
+    and explicitly skip 0-length pseudogene records."""
     monkeypatch.chdir(tmp_path)
     orfs = tmp_path / "genome_ORFs.fasta"
     orfs.write_text(">gORF_1\nMAAAAAAAAK\n")
@@ -47,25 +77,31 @@ def test_mark_annotated_headers(synthetic_workspace: SyntheticWorkspace, tmp_pat
     out = (tmp_path / "annotated.fasta").read_text()
     first_hdr = out.splitlines()[0]
     assert first_hdr == ">P12345_ANNO Some protein description", f"Duplicated header ID: {first_hdr!r}"
+    assert "Rv2427A" not in out
+    assert db.skipped_empty_anno == 1
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-16C (Phase 1): SQLDatabase swallows UNIQUE constraint failed on rerun and exports stale ORFs")
 def test_sqlite_rerun_clean(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     """BUG-16C: Re-running database generation in the same outdir must replace stale
     SQLite entries rather than silently swallowing UNIQUE errors."""
+    from src.sequtils.database import DatabaseGenerator
+    from src.sequtils.frame_translation import GenomeTranslator
+
     monkeypatch.chdir(tmp_path)
     fa1 = tmp_path / "g1.fa"
     fa1.write_text(">chr1\n" + "ATG" + "AAA" * 10 + "TAA\n")
-    ft1 = FrameTranslator(str(fa1), starts=["ATG"], stops=["TAA"], minsize=30, maxsize=300)
-    ft1.six_frame_translation()
-    SQLDatabase(ft1.orfs, "genome_database.db", "gORF").create_table().add_orfs().to_fasta("out.fa")
+    orfs1 = GenomeTranslator(sequence=str(fa1), form="fasta", minsize=30, maxsize=300).parse_frames(
+        starts=["ATG"], stops=["TAA"], seqtype="aa", entry="full"
+    )
+    DatabaseGenerator(name="genome", db_type="sql").add_orfs(orfs1).to_fasta("out.fa", identifier="g")
 
     fa2 = tmp_path / "g2.fa"
     fa2.write_text(">chr1\n" + "ATG" + "CCC" * 10 + "TAA\n")
-    ft2 = FrameTranslator(str(fa2), starts=["ATG"], stops=["TAA"], minsize=30, maxsize=300)
-    ft2.six_frame_translation()
-    SQLDatabase(ft2.orfs, "genome_database.db", "gORF").create_table().add_orfs().to_fasta("out.fa")
+    orfs2 = GenomeTranslator(sequence=str(fa2), form="fasta", minsize=30, maxsize=300).parse_frames(
+        starts=["ATG"], stops=["TAA"], seqtype="aa", entry="full"
+    )
+    DatabaseGenerator(name="genome", db_type="sql").add_orfs(orfs2).to_fasta("out.fa", identifier="g")
 
     text = (tmp_path / "out.fa").read_text()
     assert "MPPPPPPPPPP" in text and "MKKKKKKKKKK" not in text, f"Stale ORFs exported on rerun:\n{text}"

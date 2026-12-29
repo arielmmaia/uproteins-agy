@@ -31,6 +31,7 @@ from src.master import Archives
 from src.database import Database
 from src.postprocess import ResultsSummarizer
 from src.pipelines import PostMSPipeline, ValidatePipeline
+from src.schema import RunManifest
 from src.sequtils.__helpers import ExternalAssemblyError
 
 
@@ -49,6 +50,7 @@ def run_workflow(
         cmd_dir = "mkdir %s" % args.outdir
         os.system(cmd_dir)
     os.chdir(args.outdir)
+    manifest = RunManifest(args.outdir)
     # if args.smorfs is not None:
     #     if args.smorfs != "YES" or args.smorfs != "NO":
     #         print("\nInvalid argument. smorfs argument must be YES or NO.\n")
@@ -93,22 +95,43 @@ def run_workflow(
             raise ExternalAssemblyError
         elif args.external_transcriptome is not None and args.external_gtf is None:
             raise ExternalAssemblyError
-        # genome = dg.OrfPrediction(args)
-        # genome.identify_orfs()
         print("Generating the genome database.")
         db = Database(args)
         db.translate()
-        # print("\nORFs identified \nNow performing steps to generate the GENOME database\n")
+        dedup_annotated = bool(getattr(args, "dedup_annotated", False))
+        drop_ambig_contam = bool(getattr(args, "drop_ambiguous_contaminants", False))
         genome_db = dg.Database("genome_ORFs.fasta", args.proteome, "genome")
         genome_db.mark_annotated()
-        genome_db.unify()
+        genome_db.unify(
+            dedup_annotated=dedup_annotated,
+            drop_ambiguous_contaminants=drop_ambig_contam,
+        )
         print("Genome database generated.")
+        db_counts = {"genome_target": genome_db.db_counts}
         if args.transcriptome:
             print("Generating the transcriptome database.")
             transcriptome_db = dg.Database("transcriptome_ORFs.fasta", args.proteome, "transcriptome")
             transcriptome_db.mark_annotated()
-            transcriptome_db.unify()
+            transcriptome_db.unify(
+                dedup_annotated=dedup_annotated,
+                drop_ambiguous_contaminants=drop_ambig_contam,
+            )
+            db_counts["transcriptome_target"] = transcriptome_db.db_counts
             print("Transcriptome database generated.")
+        manifest.record_stage(
+            mode="database",
+            cli_args=vars(args),
+            input_files={"genome": args.genome, "proteome": args.proteome},
+            active_policies={
+                "database_maxsize": int(args.maxsize),
+                "database_minsize": int(args.minsize),
+                "starts": list(args.starts) if isinstance(args.starts, (list, tuple)) else str(args.starts),
+                "stops": list(args.stops) if isinstance(args.stops, (list, tuple)) else str(args.stops),
+                "dedup_annotated": dedup_annotated,
+                "drop_ambiguous_contaminants": drop_ambig_contam,
+            },
+            db_counts=db_counts,
+        )
 
     elif mode == "ms":
         genome = ps.PeptideSearch("Genome", args.mass_spec, "genome_database.fasta", args)
@@ -117,6 +140,7 @@ def run_workflow(
         genome_decoy.reverse_sequences().to_fasta()
         genome_decoy_search = ps.PeptideSearch("Genome", args.mass_spec, "Genome/Percolator/Genome_decoy.fasta", args, decoy=True)
         genome_decoy_search.peptide_identification()
+        decoy_counts = {"genome_decoy": genome_decoy.decoy_counts}
         if args.transcriptome:
             transcriptome = ps.PeptideSearch("Transcriptome", args.mass_spec, "transcriptome_database.fasta", args)
             transcriptome.peptide_identification()
@@ -124,16 +148,53 @@ def run_workflow(
             transcriptome_decoy.reverse_sequences().to_fasta()
             transcriptome_decoy_search = ps.PeptideSearch("Transcriptome", args.mass_spec, "Transcriptome/Percolator/Transcriptome_decoy.fasta", args, decoy=True)
             transcriptome_decoy_search.peptide_identification()
+            decoy_counts["transcriptome_decoy"] = transcriptome_decoy.decoy_counts
+        manifest.record_stage(
+            mode="ms",
+            cli_args=vars(args),
+            db_counts=decoy_counts,
+        )
 
     elif mode == "postms":
         """ newest method """
         validators.validate_postms(args, subparser)
 
-        genome = PostMSPipeline(args=args, filetype='genome', folder='Genome')
+        fdr_mode = getattr(args, "fdr_mode", "global")
+        genome = PostMSPipeline(
+            args=args,
+            filetype='genome',
+            folder='Genome',
+            qvalue=args.qvalue,
+            pep=args.pep,
+            fdr_mode=fdr_mode,
+        )
         genome.run()
+        fdr_diag = {"genome": genome.fdr_diagnostics}
         if args.transcriptome:
-            transcriptome = PostMSPipeline(args=args, filetype='transcriptome', folder='Transcriptome')
+            transcriptome = PostMSPipeline(
+                args=args,
+                filetype='transcriptome',
+                folder='Transcriptome',
+                qvalue=args.qvalue,
+                pep=args.pep,
+                fdr_mode=fdr_mode,
+            )
             transcriptome.run()
+            fdr_diag["transcriptome"] = transcriptome.fdr_diagnostics
+        manifest.record_stage(
+            mode="postms",
+            cli_args=vars(args),
+            input_files={"genome": args.genome, "proteome": args.proteome},
+            active_policies={
+                "fdr_mode": fdr_mode,
+                "search_input": getattr(args, "search_input", "separate"),
+                "fdr_group": getattr(args, "fdr_group", None),
+                "qvalue": float(args.qvalue),
+                "pep": float(args.pep),
+                "legacy_columns": bool(getattr(args, "legacy_columns", False)),
+            },
+            fdr_diagnostics=fdr_diag,
+        )
         """ new method """
 
     elif mode == "validate":

@@ -3,7 +3,7 @@
 
 """Tier 1 unit tests for target/decoy/contaminant FASTA contracts (Contract 2).
 
-Tickets covered: BUG-01, BUG-02, BUG-19A.
+Tickets covered: BUG-01, BUG-02, BUG-19A, METH-03.
 """
 
 from __future__ import annotations
@@ -12,7 +12,9 @@ import pathlib
 
 import pytest
 
+from src.database import database_generator as dg
 from src.percolator import Decoy as ActiveDecoy
+from src.percolator import DecoyGenerator
 
 
 def _parse_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
@@ -33,51 +35,117 @@ def _parse_fasta(path: pathlib.Path) -> list[tuple[str, str]]:
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-01 (Phase 1): Decoy.to_fasta appends forward contaminants without decoy_ prefix")
 def test_target_only_contam(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     """Contract 2 / BUG-01: Decoy FASTA must contain ONLY decoy_-prefixed entries
-    (1:1 with target DB) and zero forward contaminant sequences lacking decoy_."""
+    (strictly 1:1 per class with target DB), while forward-only _CONTAM entries live in target DB."""
     monkeypatch.chdir(tmp_path)
-    target_fa = tmp_path / "genome_database.fasta"
-    target_fa.write_text(">gORF_1\nMPEPTIDEK\n>P12345_ANNO\nMAAAAAK\n")
+    orfs = tmp_path / "genome_ORFs.fasta"
+    orfs.write_text(">gORF_chr1_1_1-27_forward\nMPEPTIDEK\n>gORF_chr1_2_31-57_forward\nMAAAAAK\n")
+    proteome = tmp_path / "proteome.fasta"
+    proteome.write_text(">P12345 Annotated protein\nMAAAAAK\n")
 
-    decoy = ActiveDecoy(db=str(target_fa), db_type="Genome")
-    # Point at real repo root so seqlib/contaminants.txt is discovered
-    decoy.path = str(pathlib.Path(__file__).resolve().parents[2])
+    db = dg.Database(str(orfs), str(proteome), "genome")
+    db.mark_annotated()
+    db.unify(dedup_annotated=False, include_contaminants=True)
+
+    target_fa = tmp_path / "genome_database.fasta"
+    target_recs = _parse_fasta(target_fa)
+    assert db.db_counts["novel"] == 2
+    assert db.db_counts["anno"] == 1
+    assert db.db_counts["contam"] == 121
+    assert db.db_counts["total"] == 124
+    assert len(target_recs) == 124
+    assert not any(h.startswith("Reverse_contaminant_") for h, _ in target_recs)
+    assert sum(1 for h, _ in target_recs if "_CONTAM" in h.split()[0]) == 121
+
+    decoy = DecoyGenerator(db=str(target_fa), db_type="Genome")
     decoy.reverse_sequences().to_fasta()
 
     decoy_fa = tmp_path / "Genome" / "Percolator" / "Genome_decoy.fasta"
-    recs = _parse_fasta(decoy_fa)
+    decoy_recs = _parse_fasta(decoy_fa)
 
-    # Every single decoy header MUST start with 'decoy_' and count must match target 1:1
-    assert len(recs) == 2, f"Expected 2 decoys matching 2 targets, got {len(recs)}"
-    assert all(h.startswith("decoy_") for h, _ in recs), "Found decoy records lacking 'decoy_' prefix"
-    assert not any(h.startswith("contaminant_") for h, _ in recs), "Forward contaminants leaked into decoy DB"
+    # Strict 1:1 per-class and global target:decoy invariant
+    assert len(decoy_recs) == len(target_recs) == 124
+    assert decoy.decoy_counts == {"novel": 2, "anno": 1, "contam": 121, "total": 124}
+    assert all(h.startswith("decoy_") for h, _ in decoy_recs)
+    assert not any(h.startswith("contaminant_") for h, _ in decoy_recs)
+    # C-terminal residue preserved on reversal: MPEPTIDEK -> EDITPEPMK
+    assert decoy_recs[0][1] == "EDITPEPMK"
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-02 (Phase 1): to_fasta runs .replace('B/X/Z','') on headers and sequences")
 def test_no_bxz_deletion(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """Contract 2 / BUG-02: Contaminant headers (e.g. UBIQUITIN07) and B/X/Z
-    sequence characters must NEVER be deleted."""
+    """Contract 2 / BUG-02: Contaminant headers (e.g. UBIQUITIN) and B/X/Z sequence
+    characters must NEVER be deleted; optional --drop-ambiguous-contaminants drops the 4 B/X/Z seqs."""
     monkeypatch.chdir(tmp_path)
-    target_fa = tmp_path / "genome_database.fasta"
-    target_fa.write_text(">gORF_1\nMPEPTIDEK\n")
+    orfs = tmp_path / "genome_ORFs.fasta"
+    orfs.write_text(">gORF_1\nMPEPTIDEK\n")
+    proteome = tmp_path / "proteome.fasta"
+    proteome.write_text(">P12345 Desc\nMGGGGGK\n")
 
-    decoy = ActiveDecoy(db=str(target_fa), db_type="Genome")
-    decoy.path = str(pathlib.Path(__file__).resolve().parents[2])
+    db = dg.Database(str(orfs), str(proteome), "genome")
+    db.mark_annotated()
+    db.unify(include_contaminants=True, drop_ambiguous_contaminants=False)
+
+    target_text = (tmp_path / "genome_database.fasta").read_text()
+    assert "UIQUITIN" not in target_text
+    assert "UBIQUITIN" in target_text
+    assert db.db_counts["contam"] == 121
+
+    decoy = ActiveDecoy(db=str(tmp_path / "genome_database.fasta"), db_type="Genome")
     decoy.reverse_sequences().to_fasta()
-
     decoy_text = (tmp_path / "Genome" / "Percolator" / "Genome_decoy.fasta").read_text()
-    assert "UIQUITIN" not in decoy_text, "Header 'UBIQUITIN' was mangled into 'UIQUITIN' by .replace('B', '')"
+    assert "UIQUITIN" not in decoy_text
+    assert "decoy_contaminant_UBIQUITIN" in decoy_text
+
+    # Optional --drop-ambiguous-contaminants removes only the 4 sequences containing B/X/Z
+    db.unify(include_contaminants=True, drop_ambiguous_contaminants=True)
+    assert db.db_counts["contam"] == 117
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-19A (Phase 1): Stale Decoy in src/postprocess/percolator.py truncates C-terminus")
-def test_single_decoy_impl(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+def test_single_decoy_impl():
     """Contract 2 / BUG-19A: Stale Decoy in src/postprocess/percolator.py must be
-    removed (while preserving PercolatorProcessing), and decoy reversal must keep C-terminus."""
+    removed (while preserving PercolatorProcessing), and src.postprocess must not export it."""
+    import src.postprocess as post_pkg
     import src.postprocess.percolator as post_perc
 
-    assert hasattr(post_perc, "PercolatorProcessing"), "PercolatorProcessing must be preserved"
-    assert not hasattr(post_perc, "Decoy"), "Stale truncating Decoy class still exists in src/postprocess/percolator.py"
+    assert hasattr(post_perc, "PercolatorProcessing")
+    assert not hasattr(post_perc, "Decoy")
+    assert not hasattr(post_pkg, "Decoy")
+
+
+@pytest.mark.unit
+def test_meth03_opt_in_exact_anno_dedup_keeps_anno_entries(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """Contract 2 / METH-03: --dedup-annotated removes ONLY predicted novel ORFs whose exact
+    protein sequence matches an _ANNO proteome entry while retaining _ANNO reference entries themselves."""
+    monkeypatch.chdir(tmp_path)
+    orfs = tmp_path / "genome_ORFs.fasta"
+    orfs.write_text(
+        ">gORF_exact_match\nMAAAAAK\n"
+        ">gORF_il_only_match\nMAAAIIK\n"
+        ">gORF_truly_novel\nMPEPTIDEK\n"
+    )
+    proteome = tmp_path / "proteome.fasta"
+    proteome.write_text(">P12345 Ref1\nMAAAAAK\n>P67890 Ref2\nMAAALLK\n")
+
+    db = dg.Database(str(orfs), str(proteome), "genome")
+    db.mark_annotated()
+
+    # Provisional default (dedup_annotated=False): all 3 novel ORFs retained
+    db.unify(dedup_annotated=False, include_contaminants=False)
+    assert db.db_counts["novel"] == 3
+    assert db.db_counts["anno"] == 2
+    assert db.db_counts["dedup_novel_removed"] == 0
+
+    # Opt-in METH-03 (dedup_annotated=True): exact match dropped, I/L kept pre-search, _ANNO retained!
+    db.unify(dedup_annotated=True, include_contaminants=False)
+    assert db.db_counts["novel"] == 2
+    assert db.db_counts["anno"] == 2
+    assert db.db_counts["dedup_novel_removed"] == 1
+    recs = dict(_parse_fasta(tmp_path / "genome_database.fasta"))
+    assert "gORF_exact_match" not in recs
+    assert "gORF_il_only_match" in recs
+    assert "gORF_truly_novel" in recs
+    assert any(k.startswith("P12345_ANNO") for k in recs)
+    assert any(k.startswith("P67890_ANNO") for k in recs)

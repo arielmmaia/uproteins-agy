@@ -24,12 +24,15 @@ from ..sequtils.__helpers import FiletypeError
 
 
 class PostMSPipeline(object):
-    def __init__(self, args, filetype, folder, qvalue=0.01, testing=False):
+    def __init__(self, args, filetype, folder, qvalue=None, pep=None, fdr_mode=None, testing=False):
         self.args = args
         self.filetype = filetype
         self.folder = folder
-        self.qValue = qvalue
+        self.qValue = float(qvalue if qvalue is not None else getattr(args, "qvalue", 0.01))
+        self.pep = float(pep if pep is not None else getattr(args, "pep", 1.0))
+        self.fdr_mode = fdr_mode if fdr_mode is not None else getattr(args, "fdr_mode", "global")
         self.testing = testing
+        self.fdr_diagnostics = {}
 
     def run(self):
         self._run_percolator()
@@ -56,9 +59,12 @@ class PostMSPipeline(object):
             raise FiletypeError
         data_filter.filter_novel()
         data_filter.unique_peptides()
+        data_filter.peptide_fdr_filter(qvalue=self.qValue, pep=self.pep)
+        data_filter.apply_fdr_mode(fdr_mode=self.fdr_mode, qvalue=self.qValue)
         data_filter.msgf_info()
         data_filter.protein_seqs()
-        data_filter.add_coordinates(qvalue=self.qValue)
+        data_filter.add_coordinates(qvalue=self.qValue, pep=self.pep)
+        self.fdr_diagnostics = data_filter.fdr_diagnostics
 
     def _select_codons(self):
         if self.filetype == 'genome':

@@ -18,67 +18,94 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+import logging
 import os
+import pathlib
 import sys
 from Bio import SeqIO
 
 
+logger = logging.getLogger(__name__)
+
+
+def classify_fasta_header(header: str) -> str:
+    """Classify a FASTA header token into 'anno', 'contam', or 'novel'."""
+    token = header.split()[0]
+    if token.startswith("decoy_"):
+        token = token[6:]
+    if "_CONTAM" in token or token.startswith("contaminant_") or token.startswith("Reverse_contaminant_"):
+        return "contam"
+    if "_ANNO" in token:
+        return "anno"
+    return "novel"
+
+
 class Decoy(object):
+    """Authoritative Contract 2 decoy FASTA generator (BUG-01, BUG-02).
+
+    Generates strictly 1:1 ``decoy_``-prefixed sequences from every non-empty record in
+    the target FASTA (``novel + _ANNO + _CONTAM``), preserving the C-terminal residue.
+    Never appends forward contaminants into the decoy FASTA and never strips ``B``,
+    ``X``, or ``Z`` characters from headers or sequences.
+    """
+
     def __init__(self, db, db_type):
         self.df = db
+        self.type = db_type
+        self.skipped_empty = 0
         self.seqs, self.entries = self.__get_seqs()
         self.reversed = []
-        self.type = db_type
+        self.decoy_counts = {"novel": 0, "anno": 0, "contam": 0, "total": 0}
         self.__create_dir()
-        self.path = sys.path[0]
+        self.path = str(pathlib.Path(__file__).resolve().parents[1])
 
     def __create_dir(self):
-        if not os.path.exists(f"{self.type}/Percolator"):
-            cmd_dir = f'mkdir {self.type}/Percolator'
-            os.system(cmd_dir)
+        os.makedirs(f"{self.type}/Percolator", exist_ok=True)
 
     def __get_seqs(self):
         seqs = []
         entries = []
-        records = SeqIO.parse(self.df, 'fasta')
-        for record in records:
-            seqs.append(record.seq)
+        for record in SeqIO.parse(self.df, "fasta"):
+            seq_str = str(record.seq).strip()
+            if not seq_str:
+                self.skipped_empty += 1
+                logger.warning("Skipping empty target sequence %r when building decoys", record.id)
+                continue
+            seqs.append(seq_str)
             entries.append(str(record.description))
         return seqs, entries
 
     def reverse_sequences(self):
-        """Reverses the amino acid sequence of a protein, except for the aa in
-        the c-terminal.
-        """
+        """Reverses the amino acid sequence of each protein, preserving the C-terminal residue."""
+        self.reversed = []
         for seq in self.seqs:
-            cterminus = seq[-1]
-            to_reverse = seq[:-1]
-            reversed = to_reverse[::-1]
-            reversed += cterminus
-            self.reversed.append(reversed)
+            if len(seq) <= 1:
+                self.reversed.append(seq)
+            else:
+                cterminus = seq[-1]
+                to_reverse = seq[:-1]
+                self.reversed.append(to_reverse[::-1] + cterminus)
         return self
-
-    def add_contaminants(self):
-        seqs = []
-        records = SeqIO.parse(f'{self.path}/seqlib/contaminants.txt', 'fasta')
-        for record in records:
-            seqs.append(f">{record.id}\n{record.seq}\n")
-        return seqs
 
     def to_fasta(self):
+        """Write 1:1 ``decoy_``-prefixed FASTA records without mutating characters."""
         out = []
-        for i in range(len(self.reversed)):
-            string = f">decoy_{self.entries[i]}\n{self.reversed[i]}\n"
-            out.append(string)
-        seqs = self.add_contaminants()
-        for seq in seqs:
-            to_add = seq.replace("B", "")
-            to_add = to_add.replace("X", "")
-            to_add = to_add.replace("Z", "")
-            out.append(to_add)
-        with open(f"{self.type}/Percolator/{self.type}_decoy.fasta", 'w') as fa:
+        counts = {"novel": 0, "anno": 0, "contam": 0, "total": 0}
+        for entry, rev_seq in zip(self.entries, self.reversed):
+            header = entry if entry.startswith("decoy_") else f"decoy_{entry}"
+            out.append(f">{header}\n{rev_seq}\n")
+            cls = classify_fasta_header(entry)
+            counts[cls] += 1
+            counts["total"] += 1
+        self.decoy_counts = counts
+        out_path = f"{self.type}/Percolator/{self.type}_decoy.fasta"
+        with open(out_path, "w") as fa:
             fa.writelines(out)
         return self
+
+
+DecoyGenerator = Decoy
+
 
 
 class PercolatorProcessing(object):

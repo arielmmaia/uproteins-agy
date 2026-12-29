@@ -66,6 +66,9 @@ class FrameTranslator(object):
             entries = ["" for i in range(len(sequences))]
 
 
+        self.orfs = []
+        self._orf_counter = 0
+
         # retrieves a list of instances of the ORF class
         forward_orfs = self.__get_cds(sequences, 'forward', start_pattern, stop_pattern, seqtype, entries)
         # adds the orfs to the self.orfs attribute
@@ -108,7 +111,6 @@ class FrameTranslator(object):
     def __get_cds(self, sequences, strand, start_pattern, stop_pattern, seqtype, entries):
         """ Returns all possible CDS for the three frames of a nucleotide sequence. """
         orfs = []
-        orf_number = 0
         for seq in range(len(sequences)):
             aa = re.finditer('(%s)(...)+?(%s)' % (start_pattern, stop_pattern), "%s" % sequences[seq], overlapped=True)
             for a in aa:
@@ -119,12 +121,19 @@ class FrameTranslator(object):
                     start = len(sequences[seq]) - start - 1
                     end = len(sequences[seq]) - end + 1
                 if self.__within_limits(orf) and "*" not in orf:
-                    orf_number += 1
-                    # orf_i = self.__check_seqtype(seqtype=seqtype, start=start+1, end=end, orf_number=orf_number,
-                    #                              strand=strand, cds=orf, chromosome=seq+1)
-                    orf_i = self.__check_seqtype(seqtype=seqtype, start=start+1, end=end, orf_number=f'{entries[seq]}_{orf_number}',
-                                                 strand=strand, cds=orf, chromosome=seq+1)
+                    self._orf_counter += 1
+                    orf_number = self._orf_counter
+                    orf_i = self.__check_seqtype(
+                        seqtype=seqtype,
+                        start=start + 1,
+                        end=end,
+                        orf_number=f'{entries[seq]}_{orf_number}',
+                        strand=strand,
+                        cds=orf,
+                        chromosome=entries[seq] or (seq + 1),
+                    )
                     if orf_i is not None:
+                        orf_i.start_codon = orf[:3].upper()
                         orfs.append(orf_i)
 
         return orfs
@@ -155,7 +164,7 @@ class FrameTranslator(object):
         if seqtype == "aa" or seqtype == "both":
             aa = Translator(orf)
             protein = aa.translate()
-        if "*" not in protein:
+        if protein is None or "*" not in protein:
             orf_i = ORF(name=f'ORF_{orf_number}', start=start, end=end, cds=cds, seq=protein,
                         strand=strand, chromosome=chromosome, transcript=transcript, origin=origin)
             return orf_i

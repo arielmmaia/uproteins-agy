@@ -45,15 +45,23 @@ class AltCodons(object):
             # print(i)
 
         # print(self.proteinSequences)
-        self.__genome_records = SeqIO.parse(genome, 'fasta')
-        self.genome_seq = [str(record.seq) for record in self.__genome_records]
+        self.__genome_records = list(SeqIO.parse(genome, 'fasta'))
+        self.genome_seqs = {str(record.id): str(record.seq) for record in self.__genome_records}
+        self.genome_seq = list(self.genome_seqs.values())
 
         self.alternatives = self.__fetch_orfs()
         self.alternatives = self.__extract_peptides()
-        # for stop in self.alternatives:
-        #     for alt in self.alternatives[stop]:
-        #         print(alt.MSPeptides, alt.name)
-        #         break
+
+    def _resolve_genome_seq(self, orf_or_name) -> str:
+        """Resolve contig sequence for an ORF object or protein header name (BUG-15)."""
+        chrom = getattr(orf_or_name, "chromosome", None)
+        if chrom is not None and str(chrom) in self.genome_seqs:
+            return self.genome_seqs[str(chrom)]
+        name = str(getattr(orf_or_name, "name", orf_or_name) or "")
+        for contig_id, seq in self.genome_seqs.items():
+            if f"_{contig_id}_" in name or name.startswith(f"gORF_{contig_id}_") or name.startswith(f"ORF_{contig_id}_"):
+                return seq
+        return next(iter(self.genome_seqs.values())) if self.genome_seqs else ""
 
     def __check_testing(self):
         if self.testing:
@@ -64,15 +72,10 @@ class AltCodons(object):
             self.subset = "Transcriptome"
             assembly = TranscriptExtractor(assembly=transcripts_fasta)
             transcripts = assembly.get_transcripts()
-            # print(transcripts)
             gff = StringTieGFF(gff)
             orf_dict = gff.get_dict()
-            # print(orf_dict)
             for gene in orf_dict:
                 orf = orf_dict[gene]
-                # print(orf, orf.name)
-
-                # orf.transcript = transcripts[orf.name]
                 if 'uproteins' in orf.name:
                     rna = '.'.join(orf.name.split(".")[:2])
                     print(rna)
@@ -99,17 +102,13 @@ class AltCodons(object):
         return int(start), int(end), strand
 
     def __get_transcript_name(self, entry):
-        # print(entry)
         gene = entry.split("_")[1]
         if 'gene' in gene:
-            # name = gene[5:]
             name = gene
         elif 'rna' in gene:
-            # name = gene[4:]
             name = gene
         else:
             splat = gene.split(".")
-            # name = f'{splat[0]}.{splat[1]}'
             name = '.'.join(splat[:2])
         return name
 
@@ -117,7 +116,6 @@ class AltCodons(object):
         splat = entry.split("_")
         coords = splat[len(splat)-2].split("-")
         start, end = coords[0], coords[1]
-        # print('transcript coordinates', entry, start, end)
         return int(start), int(end)
 
     def __fetch_orfs(self):
@@ -134,28 +132,19 @@ class AltCodons(object):
                 transcript = None
             elif self.subset == "Transcriptome":
                 name = self.__get_transcript_name(self.names[i])
-
                 start, end = self.__get_transcript_coordinates(self.names[i])
-                # print(name)
-                # print(start, end)
-                # start, end, strand = self.tORFs[name].start, self.tORFs[name].end, 'forward'
                 strand = 'forward'
-                # print(name)
-                # print(self.tORFs)
-                # print(self.tORFs)
-                # print(name)
                 transcript = self.tORFs[name].transcript
-                # print(transcript)
+            contig_seq = self._resolve_genome_seq(self.names[i]) if self.subset == "Genome" else ""
             if strand == 'forward':
                 if self.subset == "Genome":
-                    seq = self.genome_seq[0][start -1: end]
+                    seq = contig_seq[start - 1: end]
                 else:
-                    seq = transcript[start -1: end]
+                    seq = transcript[start - 1: end]
             else:
-                seq = self.genome_seq[0][end-1: start][::-1]
+                seq = contig_seq[end - 1: start][::-1]
                 to_comp = Translator(seq)
                 seq = to_comp.complement()
-
 
             orf = ORF(name=self.names[i], start=int(start), end=int(end), seq=seq, strand=strand, protein_sequence=self.proteinSequences[i])
             orf.transcript = transcript
@@ -283,7 +272,7 @@ class AltCodons(object):
 
     def __check_subset(self, orf):
         if self.subset == "Genome":
-            sequence = self.genome_seq[0]
+            sequence = self._resolve_genome_seq(orf)
         else:
             sequence = orf.transcript
         return sequence
@@ -300,11 +289,8 @@ class AltCodons(object):
         to hell with python PEPs. I must remind myself to improve the readability of this chaotic mess. """
         print("extending ORFS")
         new_alts = {}
-        # rev_genome = self.genome_seq[0][::-1]
-        # print("extend_orfs")
         for alts in self.alternatives:
             for alt in self.alternatives[alts]:
-                # print(alt.strand)
                 nucs = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G'}
                 sequence = self.__check_subset(alt)
                 transcript = self.__check_transcript(alt)
@@ -316,47 +302,30 @@ class AltCodons(object):
                     seq = "dummy"
                     while extend and (alt.start - i) > 0:
                         s_codon = sequence[alt.start - i - 1: alt.start - i + 2]
-                        # print(s_codon)
-                        real_start = sequence[alt.start + 2 - i: alt.start - i + 5]  # as we stop the loop
-                        # at the STOP codon, the real START codon should be 3 nucleotides downstream from that STOP
+                        real_start = sequence[alt.start + 2 - i: alt.start - i + 5]
                         if real_start in args.starts:
                             extended = real_start
                             position = alt.start - i
-                            # print('transcript:', alt.transcriptName, transcript)
-
                             seq = sequence[alt.start-i+2: alt.end]
-                            # print('seq:', seq)
-                            # print('forward_seq')
-                            # new_alts  = self.__check_length(seq, alt, new_alts, i)
                             self.__add_extended(new_alts, position, alt, extended, seq, transcript=transcript,
                                                 transcript_name=alt.transcriptName)
 
                         if s_codon in args.stops:
                             extend = False
-
-                            if extended != 'same':
-
-                                # new_alts =
-                                ...
-                            # print("STOP RIGHT THERE MATE")
-                            # print(extended)
                         i += 3
                 else:
                     i = 3
                     extend = True
                     transcript = None
+                    contig_seq = self._resolve_genome_seq(alt)
                     while extend:
-                        ex_start = self.genome_seq[0][alt.end - 1: alt.start + i][::-1]
+                        ex_start = contig_seq[alt.end - 1: alt.start + i][::-1]
                         ex_seq = self.complement(ex_start)
-                        # print('rev_seq')
 
-                        ex_codon = self.genome_seq[0][alt.start + i - 3:alt.start + i][::-1]
+                        ex_codon = contig_seq[alt.start + i - 3:alt.start + i][::-1]
                         ex_codon = self.complement(ex_codon)
-                        # print(ex_start)
                         i += 3
-                        # print(f'codon: {ex_codon}')
                         if ex_codon in args.starts:
-                            # new_alts = self.__check_length(alt=alt, new_alts=new_alts, i=i, seq=ex_seq)
                             self.__add_extended(alt=alt, new_alts=new_alts, s_codon=ex_codon, seq=ex_seq,
                                                 start_pos=alt.start +i-6, transcript=transcript)
                             # print(alt.start+i-3, alt.end)

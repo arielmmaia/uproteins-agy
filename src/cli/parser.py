@@ -203,6 +203,23 @@ _database_parser.add_argument(
     "transcriptome assembly",
     type=_types.FilePath
 )
+_database_parser.add_argument(
+    "--dedup-annotated",
+    dest="dedup_annotated",
+    action="store_true",
+    default=False,
+    help="Opt-in (METH-03, default False): remove predicted novel ORFs whose "
+    "protein sequence exactly matches an annotated proteome (_ANNO) entry "
+    "from the target FASTA while retaining all _ANNO entries."
+)
+_database_parser.add_argument(
+    "--drop-ambiguous-contaminants",
+    dest="drop_ambiguous_contaminants",
+    action="store_true",
+    default=False,
+    help="Opt-in (Contract 2, default False): exclude the 4 forward contaminant "
+    "sequences containing ambiguous residues (B/X/Z) instead of retaining them verbatim."
+)
 
 # =======
 # MS MODE
@@ -387,11 +404,11 @@ _postms_parser.add_argument(
     help="Path to a GFF file",
     type=_types.FilePath
 )
-# TODO: Check appropiate type
 _postms_parser.add_argument(
     "--pep",
     help="Posterior Error Probability (PEP) cutoff for percolator output.",
-    default=1
+    type=float,
+    default=1.0
 )
 _postms_parser.add_argument(
     "--qvalue",
@@ -426,6 +443,38 @@ _postms_parser.add_argument(
     help="Maximum ORF size (in nucleotides)",
     type=int,
     default=300
+)
+_postms_parser.add_argument(
+    "--fdr-mode",
+    dest="fdr_mode",
+    choices=("global", "subgroup"),
+    default="global",
+    help="FDR estimation mode (METH-01). Provisional default: 'global' "
+    "(backward compatibility; paired subgroup FDR diagnostics are still recorded "
+    "in run_manifest.json). Use 'subgroup' to filter by paired novel-class q-values."
+)
+_postms_parser.add_argument(
+    "--search-input",
+    dest="search_input",
+    choices=("separate", "concatenated"),
+    default="separate",
+    help="Percolator --search-input mode (METH-01). Default: 'separate'."
+)
+_postms_parser.add_argument(
+    "--fdr-group",
+    dest="fdr_group",
+    type=_types.FilePath,
+    default=None,
+    help="Optional TSV/CSV manifest mapping MS run files to FDR groups "
+    "stratified by experimental settings (METH-11)."
+)
+_postms_parser.add_argument(
+    "--legacy-columns",
+    dest="legacy_columns",
+    action="store_true",
+    default=False,
+    help="Emit legacy result column names ('ORF name', 'Protein sequence', "
+    "'Genome Coordinates') alongside canonical v2 columns (Contract 1)."
 )
 
 # =============
