@@ -87,6 +87,7 @@ def test_phase1_provisional_defaults_and_fdr_groups(tmp_path: pathlib.Path, tmp_
     assert pms_args.fdr_mode == "global"
     assert pms_args.search_input == "separate"
     assert pms_args.fdr_group is None
+    assert pms_args.protein_fdr is None
     assert pms_args.legacy_columns is False
     assert isinstance(pms_args.pep, float) and pms_args.pep == 1.0
 

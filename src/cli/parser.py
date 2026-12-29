@@ -476,6 +476,15 @@ _postms_parser.add_argument(
     help="Emit legacy result column names ('ORF name', 'Protein sequence', "
     "'Genome Coordinates') alongside canonical v2 columns (Contract 1)."
 )
+_postms_parser.add_argument(
+    "--protein-fdr",
+    dest="protein_fdr",
+    type=float,
+    default=None,
+    help="Optional protein-level q-value cutoff from Percolator _protein_results.txt (BUG-03B). "
+    "When omitted (default None), _protein_results.txt is still read to annotate protein_qvalue "
+    "and single_peptide_only without silently discarding single-peptide smORFs."
+)
 
 # =============
 # VALIDATE MODE

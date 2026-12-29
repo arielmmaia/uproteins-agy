@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 from Bio import SeqIO
 
-from ..schema import normalize_deamidation, normalize_il, normalize_peptide
+from ..schema import ORFCatalog, normalize_deamidation, normalize_il, normalize_peptide
 from ..sequtils import (
     Enrichment,
     GenomeCoordinates,
@@ -244,12 +244,25 @@ def compute_subgroup_fdr(
         }
 
     novel_df["_score_num"] = pd.to_numeric(novel_df[score_col], errors="coerce").fillna(-np.inf)
-    novel_df = novel_df.sort_values(by="_score_num", ascending=False, kind="mergesort").reset_index(drop=True)
+    # Sort descending by score; within tied scores evaluate threshold totals conservatively
+    novel_df = novel_df.sort_values(
+        by=["_score_num", "_label"], ascending=[False, True], kind="mergesort"
+    ).reset_index(drop=True)
 
+    scores = novel_df["_score_num"].to_numpy()
     is_target = (novel_df["_label"] == 1).to_numpy()
     cum_t = np.cumsum(is_target)
     cum_d = np.cumsum(~is_target)
-    raw_fdr = np.where(cum_t > 0, cum_d / np.maximum(cum_t, 1), 1.0)
+
+    # Collapse ties so every row sharing score s receives the full threshold ratio D(>=s)/T(>=s)
+    n_rows = len(scores)
+    tie_end = np.arange(n_rows)
+    for i in range(n_rows - 2, -1, -1):
+        if scores[i] == scores[i + 1]:
+            tie_end[i] = tie_end[i + 1]
+    thr_t = cum_t[tie_end]
+    thr_d = cum_d[tie_end]
+    raw_fdr = np.where(thr_t > 0, thr_d / np.maximum(thr_t, 1), 1.0)
     raw_fdr = np.minimum(raw_fdr, 1.0)
     subgroup_q = np.minimum.accumulate(raw_fdr[::-1])[::-1]
     novel_df["subgroup_qvalue"] = subgroup_q
@@ -380,6 +393,88 @@ class PostPercolator(object):
         }
         return self
 
+    def protein_fdr_filter(self, protein_fdr: Optional[float] = None):
+        """Read Percolator ``_protein_results.txt`` to annotate ``protein_qvalue`` & ``single_peptide_only``
+        and enforce protein-level FDR when ``protein_fdr`` is provided (BUG-03B)."""
+        prot_results_path = pathlib.Path(f'{self.folder}/Percolator/{self.filetype}_protein_results.txt')
+        utps_path = pathlib.Path(f'{self.percDir}/{self.filetype}_utps.txt')
+        if not prot_results_path.is_file() or not utps_path.is_file():
+            return self
+
+        prot_df = pd.read_csv(prot_results_path, sep='\t')
+        utp_df = pd.read_csv(utps_path, sep='\t')
+        if utp_df.empty:
+            return self
+
+        prot_q_map: dict[str, float] = {}
+        prot_pep_sets: dict[str, set[str]] = {}
+        if not prot_df.empty and "ProteinId" in prot_df.columns:
+            prot_df = prot_df[prot_df["q-value"].astype(str) != "q-value"].copy()
+            for _, row in prot_df.iterrows():
+                raw_ids = _protein_tokens(row["ProteinId"])
+                q_val = pd.to_numeric(row.get("q-value"), errors="coerce")
+                q_float = float(q_val) if pd.notna(q_val) else 1.0
+                peps_field = str(row.get("peptideIds", "") or "").strip()
+                pep_tokens = [
+                    normalize_peptide(tok)
+                    for tok in peps_field.split()
+                    if tok.strip()
+                ]
+                for pid in raw_ids:
+                    if _is_anno_or_contam_token(pid) or pid.startswith("decoy_"):
+                        continue
+                    prev = prot_q_map.get(pid)
+                    if prev is None or q_float < prev:
+                        prot_q_map[pid] = q_float
+                    prot_pep_sets.setdefault(pid, set()).update(pep_tokens)
+
+        # Also count distinct normalized peptides observed per protein in UTPs
+        utp_pep_counts: dict[str, set[str]] = {}
+        for raw_prots, raw_pep in zip(
+            utp_df["proteinIds"].astype(str).tolist(),
+            utp_df["peptide"].astype(str).tolist(),
+        ):
+            norm_p = normalize_peptide(raw_pep)
+            for pid in _protein_tokens(raw_prots):
+                utp_pep_counts.setdefault(pid, set()).add(norm_p)
+
+        row_qvals: list[float] = []
+        row_single_pep: list[bool] = []
+        row_pass: list[bool] = []
+        for raw_prots in utp_df["proteinIds"].astype(str).tolist():
+            pids = [
+                pid for pid in _protein_tokens(raw_prots)
+                if not (_is_anno_or_contam_token(pid) or pid.startswith("decoy_"))
+            ]
+            q_candidates = [prot_q_map[pid] for pid in pids if pid in prot_q_map]
+            best_q = min(q_candidates) if q_candidates else 1.0
+            max_distinct_peps = max(
+                (len(prot_pep_sets.get(pid, set()) | utp_pep_counts.get(pid, set())) for pid in pids),
+                default=0,
+            )
+            row_qvals.append(best_q)
+            row_single_pep.append(max_distinct_peps <= 1)
+            row_pass.append(True if protein_fdr is None else best_q <= float(protein_fdr))
+
+        before = len(utp_df)
+        out_df = utp_df.copy()
+        out_df["protein_qvalue"] = row_qvals
+        out_df["single_peptide_only"] = row_single_pep
+        out_df["protein_fdr_pass"] = row_pass
+        if protein_fdr is not None:
+            out_df = out_df[out_df["protein_fdr_pass"]].copy()
+        out_df.to_csv(utps_path, sep='\t', index=False)
+
+        self.fdr_diagnostics["protein_fdr"] = {
+            "mode": "filter" if protein_fdr is not None else "annotate_only",
+            "cutoff": float(protein_fdr) if protein_fdr is not None else None,
+            "proteins_in_results": len(prot_q_map),
+            "psms_before": before,
+            "psms_after": len(out_df),
+            "single_peptide_only_psms": int(sum(row_single_pep)),
+        }
+        return self
+
     def apply_fdr_mode(self, fdr_mode: str = "global", qvalue: float = 0.01):
         """Record paired novel-subgroup FDR diagnostics and optionally filter when fdr_mode=='subgroup' (METH-01)."""
         pin_path = pathlib.Path(f'{self.folder}/Percolator/{self.folder}_pin.txt')
@@ -465,12 +560,13 @@ class PostPercolator(object):
         protein.filter_from_utp()
         protein.add_proteins(f'{self.percDir}/{self.filetype}_results_02.txt')
 
-    def add_coordinates(self, qvalue=0.01, pep=1.0):
+    def add_coordinates(self, qvalue=0.01, pep=1.0, catalog_path: Optional[str | pathlib.Path] = None):
         coords = Coordinator(
             proteined=f'{self.percDir}/{self.filetype}_proteined.tsv',
             utps=f'{self.percDir}/{self.filetype}_utps.txt',
             qvalue=qvalue,
             pep=pep,
+            catalog_path=catalog_path,
         )
         coords.add_information(f'{self.percDir}/{self.filetype}_results_02.txt')
 
@@ -532,42 +628,89 @@ class AnnoFilter(object):
         return self
 
 
+def _extract_protein_id_tokens(raw_protein: str) -> set[str]:
+    """Extract exact protein IDs from MS-GF+ ';'/'(' formatted Protein columns (no regex)."""
+    tokens: set[str] = set()
+    for part in str(raw_protein).replace(";", ",").split(","):
+        tok = part.strip().split("(")[0].strip()
+        if tok:
+            tokens.add(tok)
+    return tokens
+
+
 class Coordinator(object):
-    def __init__(self, utps, proteined, qvalue=0.01, pep=1.0):
+    def __init__(
+        self,
+        utps,
+        proteined,
+        qvalue=0.01,
+        pep=1.0,
+        catalog_path: Optional[str | pathlib.Path] = None,
+    ):
         self.UTPs = pd.read_csv(utps, sep='\t')
-        self.UTPs = self.UTPs[self.UTPs["q-value"].astype(str) != "q-value"]
-        self.UTPs["q-value"] = pd.to_numeric(self.UTPs["q-value"], errors="coerce")
-        mask = self.UTPs["q-value"] <= float(qvalue)
-        if "posterior_error_prob" in self.UTPs.columns:
-            pep_vals = pd.to_numeric(self.UTPs["posterior_error_prob"], errors="coerce")
-            mask = mask & (pep_vals <= float(pep))
-        self.UTPs = self.UTPs[mask]
+        if not self.UTPs.empty and "q-value" in self.UTPs.columns:
+            self.UTPs = self.UTPs[self.UTPs["q-value"].astype(str) != "q-value"].copy()
+            # Only apply q-value / PEP cutoff if UTPs were not already filtered by PercolatorUTP
+            if "Unique Peptide" not in self.UTPs.columns:
+                self.UTPs["q-value"] = pd.to_numeric(self.UTPs["q-value"], errors="coerce")
+                mask = self.UTPs["q-value"] <= float(qvalue)
+                if "posterior_error_prob" in self.UTPs.columns:
+                    pep_vals = pd.to_numeric(self.UTPs["posterior_error_prob"], errors="coerce")
+                    mask = mask & (pep_vals <= float(pep))
+                self.UTPs = self.UTPs[mask].copy()
         self.proteined = pd.read_csv(proteined, sep='\t')
+        self.catalog_index = (
+            ORFCatalog(catalog_path).read_index()
+            if catalog_path is not None and pathlib.Path(catalog_path).is_file()
+            else {}
+        )
         self.coordinates = self._get_coordinates()
 
     def _get_coordinates(self):
+        coordict = {}
+        if self.UTPs.empty:
+            return coordict
         coordinates = self.UTPs["Genome Coordinates"].tolist()
         orfs = self.UTPs["proteinIds"].tolist()
-        coordict = {}
         for coords, orf in zip(coordinates, orfs):
-            coord_list = str(coords).split(",")
-            orf_list = str(orf).split(",")
+            coord_list = [c.strip() for c in str(coords).split(",")]
+            orf_list = [o.strip() for o in str(orf).split(",")]
             for i in range(min(len(coord_list), len(orf_list))):
-                if orf_list[i] not in coordict:
-                    coordict[orf_list[i]] = coord_list[i]
+                oid = orf_list[i]
+                if oid not in coordict:
+                    rec = self.catalog_index.get(oid)
+                    if rec is not None:
+                        coordict[oid] = f"{rec.genome_start}-{rec.genome_end}"
+                    else:
+                        coordict[oid] = coord_list[i]
         return coordict
 
     def add_information(self, output):
+        if self.proteined.empty or not self.coordinates:
+            ndf = pd.DataFrame(columns=list(self.proteined.columns) + ["Genome Coordinates"])
+            ndf.to_csv(output, sep='\t', index=False)
+            return self
+
+        token_sets = [
+            _extract_protein_id_tokens(p) for p in self.proteined["Protein"].tolist()
+        ]
         frames = []
-        for protein in self.coordinates:
-            df = self.proteined[self.proteined["Protein"].str.contains(protein)].copy()
-            if df.empty:
+        for protein, coord_str in self.coordinates.items():
+            mask = [protein in toks for toks in token_sets]
+            if not any(mask):
                 continue
-            proteins = df["Protein"].tolist()
-            new_proteins = [protein for _ in proteins]
-            coordinates = [self.coordinates[protein] for _ in proteins]
-            df.insert(min(8, len(df.columns)), "entry", new_proteins)
-            df.insert(min(5, len(df.columns)), "Genome Coordinates", coordinates)
+            df = self.proteined.loc[mask].copy()
+            n_rows = len(df)
+            df.insert(min(8, len(df.columns)), "entry", [protein] * n_rows)
+            df.insert(min(5, len(df.columns)), "Genome Coordinates", [coord_str] * n_rows)
+            rec = self.catalog_index.get(protein)
+            if rec is not None:
+                df["orf_id"] = protein
+                df["contig"] = rec.contig
+                df["strand"] = rec.strand
+                df["genome_start"] = rec.genome_start
+                df["genome_end"] = rec.genome_end
+                df["genome_stop_coord"] = rec.genome_stop_coord
             frames.append(df)
         if frames:
             ndf = pd.concat(frames, ignore_index=True).drop_duplicates()
@@ -576,10 +719,11 @@ class Coordinator(object):
         else:
             ndf = pd.DataFrame(columns=list(self.proteined.columns) + ["Genome Coordinates"])
         ndf.to_csv(output, sep='\t', index=False)
+        return self
 
 
 class ProteinFDR(object):
-    def __init__(self, folder, filetype, fdr=0.5):
+    def __init__(self, folder, filetype, fdr=0.01):
         self.folder = folder
         self.filetype = filetype
         self.fdr = fdr
@@ -589,33 +733,39 @@ class ProteinFDR(object):
 
     def __cat_protein_results(self):
         self.catProteinFile = f'{self.percDir}/{self.filetype}_cat_protein_results.txt'
-        os.system(f'cat {self.folder}/Percolator/*protein_results* > {self.catProteinFile}')
+        perc_dir = pathlib.Path(self.folder) / "Percolator"
+        files = sorted(perc_dir.glob("*protein_results*"))
+        frames = [pd.read_csv(f, sep='\t') for f in files if f.is_file() and f.stat().st_size > 0]
+        if frames:
+            pd.concat(frames, ignore_index=True).to_csv(self.catProteinFile, sep='\t', index=False)
+        else:
+            pathlib.Path(self.catProteinFile).write_text("ProteinId\tProteinGroupId\tq-value\tposterior_error_prob\tpeptideIds\n")
         return self
 
     def protein_cutoff(self):
         df = pd.read_csv(self.catProteinFile, sep='\t')
-        df = df[df["q-value"] != "q-value"]
-        # df["q-value"] = df["q-value"].astype(float).fillna(1, 1)
-        new_q = [float(i) for i in df["q-value"].tolist()]
-        df = df.drop(columns="q-value")
-        df.insert(3, "q-value", new_q)
-        df = df[df['q-value'] <= self.fdr]
-        self.filteredProtein = df
+        df = df[df["q-value"].astype(str) != "q-value"].copy()
+        df["q-value"] = pd.to_numeric(df["q-value"], errors="coerce")
+        self.filteredProtein = df[df["q-value"] <= float(self.fdr)].copy()
+        return self
 
     def apply_to_psm(self):
-        """ filters {filetype}_proteined based on proteins present in self.filteredProtein. Must define this attribute
-        with self.protein_cutoff() before calling this function. """
-        protein_df = self.filteredProtein[self.filteredProtein["ProteinId"].str.contains('ANNO') == False]
-        names = protein_df["ProteinId"].tolist()
+        """Filter {filetype}_proteined by exact protein IDs in self.filteredProtein."""
+        prot_ids = self.filteredProtein["ProteinId"].astype(str)
+        keep_prot = ~prot_ids.apply(
+            lambda p: any(_is_anno_or_contam_token(tok) or tok.startswith("decoy_") for tok in _protein_tokens(p))
+        )
+        passing_ids = {
+            tok
+            for p in prot_ids[keep_prot].tolist()
+            for tok in _protein_tokens(p)
+        }
         results = pd.read_csv(f'{self.percDir}/{self.filetype}_proteined.tsv', sep='\t')
-        filtered_results = pd.DataFrame(columns=results.columns)
-        for i in names:
-            # print(i)
-            df = results[results["Protein"].str.contains(i) == True]
-            filtered_results = filtered_results.append(df)
-        filtered_results = filtered_results.drop_duplicates()
+        mask = [bool(_extract_protein_id_tokens(p) & passing_ids) for p in results["Protein"].tolist()]
+        filtered_results = results.loc[mask].drop_duplicates()
         self.ProteinPSMFiltered = f'{self.percDir}/{self.filetype}_psm_protein_filtered.txt'
         filtered_results.to_csv(self.ProteinPSMFiltered, sep='\t', index=False)
+        return self
 
     def __get_utp_prots_and_coords(self):
         utps = f'{self.percDir}/{self.filetype}_utps.txt'
@@ -625,57 +775,43 @@ class ProteinFDR(object):
         prots = []
         coords = []
         for prot_list, coord_list in zip(prots_utp, coords_utp):
-            splat_prot = prot_list.split(",")
-            splat_coords = coord_list.split(",")
-            # if len(splat_prot) > 1:
+            splat_prot = str(prot_list).split(",")
+            splat_coords = str(coord_list).split(",")
             for prot, coord in zip(splat_prot, splat_coords):
-                prots.append(prot)
-                coords.append(coord)
-            # else:
-            #     prots.append(splat_prot)
-            #     coords.append(splat_coords)
+                prots.append(prot.strip())
+                coords.append(coord.strip())
         return prots, coords
 
     def __rename_orfs(self):
         """ Removes the (...) from ORFs entries inside psm_protein_filtered.txt"""
         df = pd.read_csv(f'{self.percDir}/{self.filetype}_psm_protein_filtered.txt', sep='\t')
-        names = df["Protein"].tolist()
-        renamed = []
-        for name in names:
-            # print(name)
-            renamed.append(name.split("(")[0])
+        renamed = [str(name).split("(")[0].strip() for name in df["Protein"].tolist()]
         df = df.drop(columns="Protein")
-        df.insert(8, "Protein", renamed)
+        df.insert(min(8, len(df.columns)), "Protein", renamed)
         return df
 
     def filter_from_utp(self):
-        """
-        Filters protein FDR results, checking if they are inside the filetype_utps.txt. Also adds coordinates to the
-        filtered protein results.
-        """
+        """Filter protein FDR results against filetype_utps.txt and attach coordinates."""
         prots, coords = self.__get_utp_prots_and_coords()
-        renamed_protein_filtered_df = self.__rename_orfs()
-        # df = renamed_protein_filtered_df[renamed_protein_filtered_df["Protein"].isin(prots)] # it's this piece of shit
-        df = renamed_protein_filtered_df
-        filtered_df = pd.DataFrame(columns=df.columns)
-        filtered_df.insert(5, "Genome Coordinates", [])
+        df = self.__rename_orfs()
+        frames = []
         for prot, coord in zip(prots, coords):
-            ndf = df[df["Protein"] == prot]
-            ncoords = []
-            for i in range(len(ndf["Protein"].tolist())):
-                ncoords.append(coord)
-            ndf.insert(5, "Genome Coordinates", ncoords)
-            filtered_df = filtered_df.append(ndf)
-        filtered_df = filtered_df.drop_duplicates()
+            ndf = df[df["Protein"] == prot].copy()
+            if ndf.empty:
+                continue
+            ndf.insert(min(5, len(ndf.columns)), "Genome Coordinates", [coord] * len(ndf))
+            frames.append(ndf)
+        if frames:
+            filtered_df = pd.concat(frames, ignore_index=True).drop_duplicates()
+        else:
+            filtered_df = pd.DataFrame(columns=list(df.columns) + ["Genome Coordinates"])
         filtered_df.to_csv(f"{self.percDir}/{self.filetype}_results_01.txt", sep='\t', index=False)
-        # print(filtered_df)
         return self
 
     def __read_db(self):
         protein_dict = {}
         db = f'{self.filetype}_database.fasta'
-        records = SeqIO.parse(db, 'fasta')
-        for record in records:
+        for record in SeqIO.parse(db, 'fasta'):
             if str(record.description) not in protein_dict:
                 protein_dict[str(record.description)] = str(record.seq)
         return protein_dict
@@ -683,12 +819,10 @@ class ProteinFDR(object):
     def add_proteins(self, output):
         db_proteins = self.__read_db()
         results = pd.read_csv(f"{self.percDir}/{self.filetype}_results_01.txt", sep='\t')
-        results = results.drop(columns="ORF Sequence")
-        fixed_seqs = []
-        entries = results["Protein"].tolist()
-        for entry in entries:
-            fixed_seqs.append(db_proteins[entry])
-        results.insert(9, "db entry", fixed_seqs)
+        if "ORF Sequence" in results.columns:
+            results = results.drop(columns="ORF Sequence")
+        fixed_seqs = [db_proteins.get(entry, "") for entry in results["Protein"].tolist()]
+        results.insert(min(9, len(results.columns)), "db entry", fixed_seqs)
         results.to_csv(output, sep='\t', index=False)
         return self
 

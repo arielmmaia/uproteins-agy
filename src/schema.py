@@ -26,10 +26,10 @@ import re
 import sqlite3
 import subprocess
 import sys
-from typing import Any, Iterable, Literal, Optional, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any, Literal
 
 import pandas as pd
-
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ def normalize_peptide(raw_pep: str) -> str:
     Verified on 134,991 / 134,991 real Mtb pin_1, genome_results_04 & transcriptome_results_04 strings.
     """
     if not isinstance(raw_pep, str):
-        raise ValueError(f"Expected string peptide, got {type(raw_pep).__name__}")
+        raise TypeError(f"Expected string peptide, got {type(raw_pep).__name__}")
     s = raw_pep.strip()
     m = re.match(r"^(?:[A-Z-]\.)?(.*?)(?:\.[A-Z-])?$", s)
     core = m.group(1) if m else s
@@ -130,12 +130,12 @@ class ORFRecord:
     length_nt: int
     start_codon: str
     aa_seq: str
-    transcript_id: Optional[str] = None
-    tx_start: Optional[int] = None
-    tx_end: Optional[int] = None
-    tx_stop_coord: Optional[int] = None
+    transcript_id: str | None = None
+    tx_start: int | None = None
+    tx_end: int | None = None
+    tx_stop_coord: int | None = None
     is_extended: bool = False
-    parent_orf_id: Optional[str] = None
+    parent_orf_id: str | None = None
     exceeds_maxsize: bool = False
     dual_start_conflict: bool = False
     peptide_admissibility_conflict: bool = False
@@ -200,7 +200,7 @@ class PeptideHit:
     is_locus_unique: bool
     best_pep_qvalue: float
     best_posterior_error_prob: float
-    most_permissive_required_5prime_coord: Optional[int] = None
+    most_permissive_required_5prime_coord: int | None = None
 
     def __post_init__(self) -> None:
         self.peptide_unmod = normalize_peptide(self.peptide_unmod)
@@ -216,7 +216,7 @@ class PeptideHit:
         qvalues: Sequence[Any],
         peps: Sequence[Any],
         is_locus_unique: bool,
-    ) -> "PeptideHit":
+    ) -> PeptideHit:
         if not raw_peptides:
             raise ValueError("Cannot build PeptideHit from empty PSM list")
         unmod = normalize_peptide(raw_peptides[0])
@@ -399,7 +399,12 @@ class ORFCatalog:
             conn.close()
 
 
-def sha256_file(path: str | pathlib.Path) -> Optional[str]:
+    def read_index(self) -> dict[str, ORFRecord]:
+        """Return an exact ``{orf_id: ORFRecord}`` index for zero-regex downstream joins."""
+        return {rec.orf_id: rec for rec in self.read_records()}
+
+
+def sha256_file(path: str | pathlib.Path) -> str | None:
     """Return hex SHA-256 of a file if it exists and is readable, else None."""
     p = pathlib.Path(path)
     if not p.is_file():
@@ -411,7 +416,7 @@ def sha256_file(path: str | pathlib.Path) -> Optional[str]:
     return h.hexdigest()
 
 
-def _detect_git_commit() -> Optional[str]:
+def _detect_git_commit() -> str | None:
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     try:
         out = subprocess.check_output(
@@ -421,7 +426,7 @@ def _detect_git_commit() -> Optional[str]:
             text=True,
         )
         return out.strip()
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
         return None
 
 
@@ -477,12 +482,12 @@ class RunManifest:
     def record_stage(
         self,
         mode: str,
-        cli_args: Optional[dict[str, Any]] = None,
-        input_files: Optional[dict[str, str | pathlib.Path]] = None,
-        active_policies: Optional[dict[str, Any]] = None,
-        db_counts: Optional[dict[str, Any]] = None,
-        fdr_diagnostics: Optional[dict[str, Any]] = None,
-        model_manifest_sha256: Optional[str] = None,
+        cli_args: dict[str, Any] | None = None,
+        input_files: dict[str, str | pathlib.Path] | None = None,
+        active_policies: dict[str, Any] | None = None,
+        db_counts: dict[str, Any] | None = None,
+        fdr_diagnostics: dict[str, Any] | None = None,
+        model_manifest_sha256: str | None = None,
     ) -> pathlib.Path:
         """Merge provenance details for a pipeline stage and atomically write run_manifest.json."""
         data = self.load()
@@ -518,19 +523,21 @@ def adapt_to_legacy_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Contract 1 ``--legacy-columns`` output adapter.
 
     Maps canonical v2 columns back to legacy headers while ALWAYS preserving true genomic
-    coordinates in ``Genome Coordinates`` (never transcript-local ``tx_start-tx_end``).
+    coordinates (1-based closed ``lo-hi`` with ``lo <= hi`` on both '+' and '-' strands,
+    never transcript-local ``tx_start-tx_end``).
     """
     out = df.copy()
-    if "orf_id" in out.columns and "ORF name" not in out.columns:
-        out.insert(0, "ORF name", out["orf_id"])
-    if "aa_seq" in out.columns and "Protein sequence" not in out.columns:
+    if "orf_id" in out.columns:
+        if "ORF name" in out.columns:
+            out["ORF name"] = out["orf_id"]
+        else:
+            out.insert(0, "ORF name", out["orf_id"])
+    if "aa_seq" in out.columns:
         out["Protein sequence"] = out["aa_seq"]
-    if (
-        "genome_start" in out.columns
-        and "genome_end" in out.columns
-        and "Genome Coordinates" not in out.columns
-    ):
-        out["Genome Coordinates"] = (
-            out["genome_start"].astype(str) + "-" + out["genome_end"].astype(str)
-        )
+    if "genome_start" in out.columns and "genome_end" in out.columns:
+        starts = pd.to_numeric(out["genome_start"], errors="coerce")
+        ends = pd.to_numeric(out["genome_end"], errors="coerce")
+        lo = starts.combine(ends, min).astype("Int64").astype(str)
+        hi = starts.combine(ends, max).astype("Int64").astype(str)
+        out["Genome Coordinates"] = lo + "-" + hi
     return out

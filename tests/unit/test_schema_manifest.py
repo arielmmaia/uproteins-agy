@@ -259,3 +259,98 @@ def test_database_mode_end_to_end_manifest_and_1to1_decoys(
     finally:
         monkeypatch.chdir(orig_cwd)
 
+
+@pytest.mark.unit
+def test_orf_catalog_downstream_coordinator_and_legacy_columns_both_strands(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Contract 1 proof: ORFCatalog populated by Database.translate() is consumed directly by
+    downstream Coordinator & ResultsWrapper, and --legacy-columns preserves true 1-based closed
+    genomic coordinates on BOTH '+' and '-' strands."""
+    from argparse import Namespace
+    from src.database.database import Database as DBDriver
+    from src.postprocess.resultwrapper import ResultsWrapper
+    from src.postprocess.specfilt import Coordinator
+
+    monkeypatch.chdir(tmp_path)
+    genome_fa = tmp_path / "dual.fa"
+    # '+' strand ORF on chr1 (1..39) + '-' strand ORF on plasmid1 (revcomp of TTA + 12*GGG + CAT -> 4..42)
+    genome_fa.write_text(
+        ">chr1\n" + "ATG" + "AAA" * 12 + "TAA\n"
+        ">plasmid1\n" + "TTA" + "GGG" * 12 + "CAT\n"
+    )
+    args = Namespace(
+        genome=str(genome_fa),
+        transcriptome=False,
+        minsize=30,
+        maxsize=300,
+        starts=["ATG"],
+        stops=["TAA", "TAG", "TGA"],
+    )
+    DBDriver(args).translate()
+
+    cat_path = tmp_path / "orf_catalog.sqlite"
+    idx = ORFCatalog(cat_path).read_index()
+    plus_rec = next(r for r in idx.values() if r.strand == "+")
+    minus_rec = next(r for r in idx.values() if r.strand == "-")
+    assert plus_rec.contig == "chr1" and plus_rec.genome_start <= plus_rec.genome_end
+    assert minus_rec.contig == "plasmid1" and minus_rec.genome_start <= minus_rec.genome_end
+
+    # 1. Coordinator consumes ORFCatalog by exact orf_id (no substring collision, enriches contig/strand/coords)
+    utps = tmp_path / "utps.txt"
+    utps.write_text(
+        "PSMId\tq-value\tposterior_error_prob\tpeptide\tproteinIds\tUnique Peptide\tGenome Coordinates\n"
+        f"s1\t0.001\t0.001\tR.PEPA.K\t{plus_rec.orf_id}\tTrue\t0-0\n"
+        f"s2\t0.001\t0.001\tR.PEPB.K\t{minus_rec.orf_id}\tTrue\t0-0\n"
+    )
+    proteined = tmp_path / "proteined.tsv"
+    proteined.write_text(
+        "SpecFile\tSpecID\tScanNum\tPeptide\tProtein\tORF Sequence\n"
+        f"r1.mzML\ts1\t1\tPEPA\t{plus_rec.orf_id}(pre=R,post=K)\t{plus_rec.aa_seq}\n"
+        f"r1.mzML\ts2\t2\tPEPB\t{minus_rec.orf_id}(pre=R,post=K)\t{minus_rec.aa_seq}\n"
+    )
+    coord_out = tmp_path / "results_02.txt"
+    Coordinator(str(utps), str(proteined), catalog_path=cat_path).add_information(str(coord_out))
+    c_df = pd.read_csv(coord_out, sep="\t")
+    assert set(c_df["contig"]) == {"chr1", "plasmid1"}
+    assert set(c_df["strand"]) == {"+", "-"}
+    # Catalog coordinates overrode dummy '0-0' UTP coords with exact genomic coordinates
+    plus_coord = c_df.loc[c_df["strand"] == "+", "Genome Coordinates"].iloc[0]
+    minus_coord = c_df.loc[c_df["strand"] == "-", "Genome Coordinates"].iloc[0]
+    assert plus_coord == f"{plus_rec.genome_start}-{plus_rec.genome_end}"
+    assert minus_coord == f"{minus_rec.genome_start}-{minus_rec.genome_end}"
+
+    # 2. ResultsWrapper consumes ORFCatalog and --legacy-columns emits true genomic coords on + and - strands
+    res04 = tmp_path / "genome_results_04.txt"
+    pd.DataFrame([
+        {
+            "SpecFile": "r1.mzML", "ScanNum": 1, "Extended ORF": plus_rec.orf_id,
+            "Extended Sequence": plus_rec.aa_seq, "Extended Coordinates": "10-20",
+            "Genome Coordinates": "999-999", "Protein": plus_rec.orf_id,
+        },
+        {
+            "SpecFile": "r1.mzML", "ScanNum": 2, "Extended ORF": minus_rec.orf_id,
+            "Extended Sequence": minus_rec.aa_seq, "Extended Coordinates": "52-90",
+            "Genome Coordinates": "888-888", "Protein": minus_rec.orf_id,
+        },
+    ]).to_csv(res04, sep="\t", index=False)
+
+    ResultsWrapper(
+        df=str(res04), folder=str(tmp_path), filetype="genome",
+        catalog_path=cat_path, legacy_columns=True,
+    ).reformat(pre_validation=True)
+    final_df = pd.read_csv(tmp_path / "Results" / "genome_pre_validation_results.txt", sep="\t")
+    assert final_df.loc[final_df["strand"] == "+", "Genome Coordinates"].iloc[0] == f"{plus_rec.genome_start}-{plus_rec.genome_end}"
+    assert final_df.loc[final_df["strand"] == "-", "Genome Coordinates"].iloc[0] == f"{minus_rec.genome_start}-{minus_rec.genome_end}"
+    assert final_df.loc[final_df["strand"] == "+", "ORF name"].iloc[0] == plus_rec.orf_id
+    assert final_df.loc[final_df["strand"] == "-", "ORF name"].iloc[0] == minus_rec.orf_id
+
+    # 3. adapt_to_legacy_columns on reverse-ordered transcript/genomic rows normalizes lo <= hi
+    tx_df = pd.DataFrame([
+        {"orf_id": "tORF_plus", "aa_seq": "MAAA", "strand": "+", "genome_start": 3331905, "genome_end": 3332045, "tx_start": 52, "tx_end": 192},
+        {"orf_id": "tORF_minus", "aa_seq": "MCCC", "strand": "-", "genome_start": 2859767, "genome_end": 2859871, "tx_start": 548, "tx_end": 652},
+    ])
+    leg = adapt_to_legacy_columns(tx_df)
+    assert list(leg["Genome Coordinates"]) == ["3331905-3332045", "2859767-2859871"]
+
+

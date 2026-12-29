@@ -160,6 +160,7 @@ def run_workflow(
         validators.validate_postms(args, subparser)
 
         fdr_mode = getattr(args, "fdr_mode", "global")
+        protein_fdr = getattr(args, "protein_fdr", None)
         genome = PostMSPipeline(
             args=args,
             filetype='genome',
@@ -167,6 +168,7 @@ def run_workflow(
             qvalue=args.qvalue,
             pep=args.pep,
             fdr_mode=fdr_mode,
+            protein_fdr=protein_fdr,
         )
         genome.run()
         fdr_diag = {"genome": genome.fdr_diagnostics}
@@ -178,6 +180,7 @@ def run_workflow(
                 qvalue=args.qvalue,
                 pep=args.pep,
                 fdr_mode=fdr_mode,
+                protein_fdr=protein_fdr,
             )
             transcriptome.run()
             fdr_diag["transcriptome"] = transcriptome.fdr_diagnostics
@@ -191,6 +194,7 @@ def run_workflow(
                 "fdr_group": getattr(args, "fdr_group", None),
                 "qvalue": float(args.qvalue),
                 "pep": float(args.pep),
+                "protein_fdr": protein_fdr,
                 "legacy_columns": bool(getattr(args, "legacy_columns", False)),
             },
             fdr_diagnostics=fdr_diag,

@@ -75,8 +75,12 @@ def test_target_only_contam(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.unit
 def test_no_bxz_deletion(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    """Contract 2 / BUG-02: Contaminant headers (e.g. UBIQUITIN) and B/X/Z sequence
-    characters must NEVER be deleted; optional --drop-ambiguous-contaminants drops the 4 B/X/Z seqs."""
+    """Contract 2 / BUG-02: Contaminant headers (e.g. UBIQUITIN) and all 4 B/X/Z
+    forward contaminant sequences must NEVER have characters deleted in target or decoy FASTAs;
+    decoy_*_CONTAM entries classify strictly into D_contam (never T_contam or D_novel)."""
+    from src.percolator import classify_fasta_header
+    from src.postprocess.specfilt import build_eligible_novel_set
+
     monkeypatch.chdir(tmp_path)
     orfs = tmp_path / "genome_ORFs.fasta"
     orfs.write_text(">gORF_1\nMPEPTIDEK\n")
@@ -87,16 +91,39 @@ def test_no_bxz_deletion(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     db.mark_annotated()
     db.unify(include_contaminants=True, drop_ambiguous_contaminants=False)
 
-    target_text = (tmp_path / "genome_database.fasta").read_text()
+    target_fa = tmp_path / "genome_database.fasta"
+    target_recs = _parse_fasta(target_fa)
+    target_text = target_fa.read_text()
     assert "UIQUITIN" not in target_text
     assert "UBIQUITIN" in target_text
     assert db.db_counts["contam"] == 121
+    # Verify all 4 forward contaminants with B/X/Z retain their ambiguous residues verbatim
+    bxz_target_contams = [
+        (h, s) for h, s in target_recs
+        if "_CONTAM" in h.split()[0] and any(ch in s for ch in ("B", "X", "Z"))
+    ]
+    assert len(bxz_target_contams) == 4
 
-    decoy = ActiveDecoy(db=str(tmp_path / "genome_database.fasta"), db_type="Genome")
+    decoy = ActiveDecoy(db=str(target_fa), db_type="Genome")
     decoy.reverse_sequences().to_fasta()
-    decoy_text = (tmp_path / "Genome" / "Percolator" / "Genome_decoy.fasta").read_text()
+    decoy_fa = tmp_path / "Genome" / "Percolator" / "Genome_decoy.fasta"
+    decoy_recs = _parse_fasta(decoy_fa)
+    decoy_text = decoy_fa.read_text()
     assert "UIQUITIN" not in decoy_text
     assert "decoy_contaminant_UBIQUITIN" in decoy_text
+    bxz_decoy_contams = [
+        (h, s) for h, s in decoy_recs
+        if "_CONTAM" in h.split()[0] and any(ch in s for ch in ("B", "X", "Z"))
+    ]
+    assert len(bxz_decoy_contams) == 4
+    # Every decoy_*_CONTAM classifies strictly as contam (D_contam), never novel (D_novel)
+    decoy_contam_hdrs = [h for h, _ in decoy_recs if "_CONTAM" in h.split()[0]]
+    assert len(decoy_contam_hdrs) == 121
+    assert all(h.startswith("decoy_") and classify_fasta_header(h) == "contam" for h in decoy_contam_hdrs)
+    e_targets, e_decoys, pair_stats = build_eligible_novel_set(target_fa, decoy_fa)
+    assert e_targets == {"gORF_1"}
+    assert e_decoys == {"decoy_gORF_1"}
+    assert pair_stats["paired_1to1"] is True
 
     # Optional --drop-ambiguous-contaminants removes only the 4 sequences containing B/X/Z
     db.unify(include_contaminants=True, drop_ambiguous_contaminants=True)

@@ -17,6 +17,8 @@
 # uProteInS. If not, see <https://www.gnu.org/licenses/>.
 
 
+import pathlib
+
 from ..postprocess import PostPercolator, ExtendedInformation, PercolatorProcessing, AllSub, TSVConverter, ResultsWrapper
 from ..sequtils.orflib import AltCodons
 from ..upstream import SDInspection
@@ -24,15 +26,23 @@ from ..sequtils.__helpers import FiletypeError
 
 
 class PostMSPipeline(object):
-    def __init__(self, args, filetype, folder, qvalue=None, pep=None, fdr_mode=None, testing=False):
+    def __init__(self, args, filetype, folder, qvalue=None, pep=None, fdr_mode=None, protein_fdr=None, testing=False):
         self.args = args
         self.filetype = filetype
         self.folder = folder
         self.qValue = float(qvalue if qvalue is not None else getattr(args, "qvalue", 0.01))
         self.pep = float(pep if pep is not None else getattr(args, "pep", 1.0))
         self.fdr_mode = fdr_mode if fdr_mode is not None else getattr(args, "fdr_mode", "global")
+        self.protein_fdr = (
+            protein_fdr if protein_fdr is not None else getattr(args, "protein_fdr", None)
+        )
         self.testing = testing
         self.fdr_diagnostics = {}
+
+    def _default_catalog_path(self) -> pathlib.Path | None:
+        name = "orf_catalog.sqlite" if self.filetype == "genome" else "transcriptome_orf_catalog.sqlite"
+        candidate = pathlib.Path(name)
+        return candidate if candidate.is_file() else None
 
     def run(self):
         self._run_percolator()
@@ -60,10 +70,15 @@ class PostMSPipeline(object):
         data_filter.filter_novel()
         data_filter.unique_peptides()
         data_filter.peptide_fdr_filter(qvalue=self.qValue, pep=self.pep)
+        data_filter.protein_fdr_filter(protein_fdr=self.protein_fdr)
         data_filter.apply_fdr_mode(fdr_mode=self.fdr_mode, qvalue=self.qValue)
         data_filter.msgf_info()
         data_filter.protein_seqs()
-        data_filter.add_coordinates(qvalue=self.qValue, pep=self.pep)
+        data_filter.add_coordinates(
+            qvalue=self.qValue,
+            pep=self.pep,
+            catalog_path=self._default_catalog_path(),
+        )
         self.fdr_diagnostics = data_filter.fdr_diagnostics
 
     def _select_codons(self):
@@ -102,7 +117,12 @@ class PostMSPipeline(object):
         ext.extract_spectra()
 
     def _reformat_results(self):
-        results = ResultsWrapper(df=f'{self.folder}/post_perc/{self.filetype}_results_04.txt', folder=self.folder,
-                                 filetype=self.filetype)
+        results = ResultsWrapper(
+            df=f'{self.folder}/post_perc/{self.filetype}_results_04.txt',
+            folder=self.folder,
+            filetype=self.filetype,
+            catalog_path=self._default_catalog_path(),
+            legacy_columns=bool(getattr(self.args, "legacy_columns", False)),
+        )
         results.reformat(pre_validation=True)
 
