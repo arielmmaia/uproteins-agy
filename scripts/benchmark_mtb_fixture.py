@@ -7,8 +7,17 @@
 Reads historical fixture files either from git history (default: ``cebff8a~1``)
 or from an extracted local archive directory (``--fixture-dir``), computes exact
 SHA-256 provenance hashes, per-class target/decoy database counts (never assuming
-global 1:1 symmetry), and reproduces every baseline metric documented in the
-v3.5 Engineering Audit & Refactoring Specification.
+global 1:1 symmetry), and computes every baseline metric directly from fixture
+data (nothing hardcoded):
+
+- Top-100 Label == -1 decoy breakdown under BOTH explicit ranking criteria:
+  1. ``top100_by_RawScore``: sorted by ``(-RawScore, -lnEValue, SpecId)``
+  2. ``top100_by_lnEValue``: sorted by ``(-lnEValue, -RawScore, SpecId)``
+- Per-scan TDC paired strictly on ``(source_mzml_file, ScanNr)`` after stripping
+  the leading ``decoy_`` prefix from ``SpecId`` and splitting before ``_SII_``.
+  (Grouping by ``ScanNr`` alone collapses 9 run files into shared scan numbers.)
+- Strict non-``_ANNO`` novel subset counts printing exact numerator, denominator,
+  and excluded mixed ``_ANNO`` + novel target rows.
 
 Usage:
     python3 scripts/benchmark_mtb_fixture.py --json-out benchmark_baseline.json
@@ -45,6 +54,12 @@ def normalize_peptide(raw_pep: str) -> str:
     if not re.fullmatch(r"[A-Z]+", core):
         raise ValueError(f"Unparseable peptide notation: {raw_pep!r} -> {core!r}")
     return core
+
+
+def parse_source_mzml_from_specid(spec_id: str) -> str:
+    """Strip leading 'decoy_' prefix and extract the source mzML run stem before '_SII_'."""
+    base = spec_id[6:] if spec_id.startswith("decoy_") else spec_id
+    return base.split("_SII_")[0]
 
 
 class FixtureLoader:
@@ -99,35 +114,70 @@ def count_fasta_classes(records: list[tuple[str, str]]) -> dict[str, int]:
     }
 
 
-def eval_ln_evalue_fdr(rows: list[tuple[float, int, bool]]) -> dict[str, float | int | None]:
-    """Compute 1.00% global FDR cutoff and corresponding novel-class FDR proxy."""
+def eval_ln_evalue_fdr(rows: list[tuple[float, int, bool, bool]]) -> dict[str, object]:
+    """Compute 1.00% global FDR cutoff and strict non-_ANNO novel-class FDR proxy.
+
+    Each tuple is ``(lnEValue, label, has_anno, has_novel)``.
+    Mixed target rows containing BOTH ``_ANNO`` and ``tORF_``/``gORF_`` are excluded
+    from the strict novel subset (matching ``AnnoFilter``) and counted explicitly.
+    """
     ranked = sorted(rows, key=lambda x: -x[0])
-    ta = da = tn = dn = 0
+    ta = da = tn = dn = t_mixed = 0
     best = None
-    for ln_e, lab, is_anno in ranked:
+    for ln_e, lab, has_anno, has_novel in ranked:
         if lab == 1:
             ta += 1
-            if not is_anno:
+            if not has_anno:
                 tn += 1
+            elif has_novel:
+                t_mixed += 1
         else:
             da += 1
-            if not is_anno:
+            if not has_anno:
                 dn += 1
         if ta > 0 and (da / ta) <= 0.01:
-            best = (ln_e, ta, da, tn, dn)
+            best = (ln_e, ta, da, tn, dn, t_mixed)
     if best is None:
         return {"achieved_1pct_global_fdr": False}
-    ln_e, ta, da, tn, dn = best
+    ln_e, ta, da, tn, dn, tm = best
     return {
         "achieved_1pct_global_fdr": True,
         "lnEValue_cutoff": round(ln_e, 4),
         "global_T": ta,
         "global_D": da,
         "global_fdr_D_over_T": round(da / ta, 6),
+        "novel_definition": "strict non-_ANNO (all mixed _ANNO+novel target rows excluded)",
+        "novel_mixed_anno_rows_excluded": tm,
         "novel_T": tn,
         "novel_D": dn,
+        "novel_fdr_numerator": dn,
+        "novel_fdr_denominator_T": tn,
+        "novel_fdr_denominator_T_plus_D": tn + dn,
         "novel_fdr_D_over_T": round(dn / max(tn, 1), 6),
         "novel_fdr_D_over_T_plus_D": round(dn / max(tn + dn, 1), 6),
+    }
+
+
+def _summarize_top100_decoys(
+    ranked_decoys: list[tuple[float, float, str, bool, bool, bool]],
+    criterion: str,
+) -> dict[str, object]:
+    top = ranked_decoys[:100]
+    fwd_c = sum(1 for x in top if x[3])
+    rev_c_only = sum(1 for x in top if (not x[3]) and x[4])
+    genuine = sum(1 for x in top if x[5])
+    raw_vals = [x[0] for x in top]
+    lne_vals = [x[1] for x in top]
+    return {
+        "ranking_criterion": criterion,
+        "forward_contaminants": fwd_c,
+        "reverse_contaminants_only": rev_c_only,
+        "total_contaminants": fwd_c + rev_c_only,
+        "genuine_decoy_prefix": genuine,
+        "RawScore_min": min(raw_vals),
+        "RawScore_max": max(raw_vals),
+        "lnEValue_min": round(min(lne_vals), 4),
+        "lnEValue_max": round(max(lne_vals), 4),
     }
 
 
@@ -143,7 +193,7 @@ def run_benchmark(loader: FixtureLoader, run_ml: bool = True) -> dict:
         }
     }
 
-    # 1. Contaminants file stats
+    # 1. Contaminants library stats
     contam_text = (REPO_ROOT / "seqlib" / "contaminants.txt").read_text()
     contam_recs = parse_fasta(contam_text)
     fwd_contam = [(h, s) for h, s in contam_recs if not h.startswith("Reverse_")]
@@ -168,60 +218,84 @@ def run_benchmark(loader: FixtureLoader, run_ml: bool = True) -> dict:
     pin_text = loader.read_text("validate/pin_files/pin_1")
     pin_lines = pin_text.splitlines()[1:]
     t_tot = d_tot = d_with_prefix = d_without_prefix = d_without_prefix_contam = 0
-    decoy_scored: list[tuple[float, str]] = []
-    clean_separate: list[tuple[float, int, bool]] = []
-    buggy_separate: list[tuple[float, int, bool]] = []
-    clean_tdc_best: dict[tuple[str, str], tuple[float, int, bool]] = {}
+    decoy_rows: list[tuple[float, float, str, bool, bool, bool]] = []
+    clean_separate: list[tuple[float, int, bool, bool]] = []
+    buggy_separate: list[tuple[float, int, bool, bool]] = []
+    clean_tdc_best: dict[tuple[str, int], tuple[float, int, bool, bool]] = {}
+    source_files: set[str] = set()
+    mixed_anno_novel_total = 0
     norm_ok = 0
 
     for line in pin_lines:
         p = line.split("\t")
         spec_id = p[0]
         lab = int(p[1])
-        scan_nr = p[2]
+        scan_nr = int(p[2])
         raw_score = float(p[5])
         ln_e = float(p[9])
         pep = p[-2]
         prots = p[-1]
-        is_anno = "_ANNO" in prots
-        is_contam = "contaminant_" in prots
+        prots_list = [x.strip() for x in prots.split(",")]
+        has_anno = any("_ANNO" in x for x in prots_list)
+        has_novel = any(("tORF_" in x or "gORF_" in x) for x in prots_list)
+        has_fwd_c = any(x.startswith("contaminant_") for x in prots_list)
+        has_rev_c = any(x.startswith("Reverse_contaminant_") for x in prots_list)
+        has_contam = has_fwd_c or has_rev_c
+        has_decoy = any(x.startswith("decoy_") for x in prots_list)
+
+        if has_anno and has_novel:
+            mixed_anno_novel_total += 1
 
         normalize_peptide(pep)
         norm_ok += 1
+
+        src_file = parse_source_mzml_from_specid(spec_id)
+        source_files.add(src_file)
 
         if lab == 1:
             t_tot += 1
         else:
             d_tot += 1
-            if "decoy_" in prots:
+            if has_decoy:
                 d_with_prefix += 1
             else:
                 d_without_prefix += 1
-                if is_contam:
+                if has_contam:
                     d_without_prefix_contam += 1
-            decoy_scored.append((raw_score, prots))
+            decoy_rows.append((raw_score, ln_e, spec_id, has_fwd_c, has_rev_c, has_decoy))
 
-        buggy_separate.append((ln_e, lab, is_anno))
-        if not is_contam:
-            clean_separate.append((ln_e, lab, is_anno))
-            base = spec_id[6:] if spec_id.startswith("decoy_") else spec_id
-            key = (base, scan_nr)
-            prev = clean_tdc_best.get(key)
+        row_fdr = (ln_e, lab, has_anno, has_novel)
+        buggy_separate.append(row_fdr)
+        if not has_contam:
+            clean_separate.append(row_fdr)
+            tdc_key = (src_file, scan_nr)
+            prev = clean_tdc_best.get(tdc_key)
             if prev is None or ln_e > prev[0]:
-                clean_tdc_best[key] = (ln_e, lab, is_anno)
+                clean_tdc_best[tdc_key] = row_fdr
 
-    decoy_scored.sort(key=lambda x: -x[0])
-    top100 = decoy_scored[:100]
+    decoy_by_raw = sorted(decoy_rows, key=lambda x: (-x[0], -x[1], x[2]))
+    decoy_by_lne = sorted(decoy_rows, key=lambda x: (-x[1], -x[0], x[2]))
+    genuine_decoys = [x for x in decoy_rows if x[5]]
+
     report["pin_1"] = {
         "total_rows": len(pin_lines),
+        "distinct_source_mzml_files": len(source_files),
+        "tdc_pairing_key": "(source_mzml_file_before__SII_, ScanNr) after stripping leading 'decoy_'",
+        "tdc_unique_scan_pairs_no_contaminants": len(clean_tdc_best),
+        "mixed_anno_and_novel_rows_total": mixed_anno_novel_total,
         "target_rows": t_tot,
         "decoy_rows_label_neg1": d_tot,
         "decoy_rows_with_decoy_prefix": d_with_prefix,
         "decoy_rows_without_decoy_prefix": d_without_prefix,
         "decoy_rows_without_prefix_matching_contaminant": d_without_prefix_contam,
-        "top100_decoys_forward_contaminants": sum(1 for _, pr in top100 if pr.startswith("contaminant_")),
-        "top100_decoys_reverse_contaminants": sum(1 for _, pr in top100 if pr.startswith("Reverse_contaminant_")),
-        "top100_decoys_normal_decoy_prefix": sum(1 for _, pr in top100 if "decoy_" in pr),
+        "max_genuine_decoy_RawScore": max(x[0] for x in genuine_decoys),
+        "max_genuine_decoy_lnEValue": round(max(x[1] for x in genuine_decoys), 4),
+        "top100_by_RawScore": _summarize_top100_decoys(
+            decoy_by_raw, "(-RawScore, -lnEValue, SpecId)"
+        ),
+        "top100_by_lnEValue": _summarize_top100_decoys(
+            decoy_by_lne, "(-lnEValue, -RawScore, SpecId)"
+        ),
         "normalize_peptide_passed": norm_ok,
         "fdr_clean_separate_lnEValue": eval_ln_evalue_fdr(clean_separate),
         "fdr_clean_tdc_lnEValue": eval_ln_evalue_fdr(list(clean_tdc_best.values())),
@@ -311,6 +385,8 @@ def run_benchmark(loader: FixtureLoader, run_ml: bool = True) -> dict:
                 )
             report["spectral_forest_baseline"] = {
                 "n_features_in": int(model.n_features_in_),
+                "code_selected_feature_count": len(feat_cols),
+                "code_and_model_feature_count_match": len(feat_cols) == int(model.n_features_in_),
                 "feature_cols": feat_cols,
                 "after_capital_Decoy_filter_rows": int((df["Proteins"].str.contains("Decoy") == False).sum()),
                 **batch_preds,
