@@ -117,12 +117,18 @@ class PostMSPipeline(object):
         ext.extract_spectra()
 
     def _reformat_results(self):
+        string_dict = None
+        if self.filetype == "transcriptome" and pathlib.Path("assembled.gtf").is_file():
+            from ..sequtils.locus import StringTieGFF
+
+            string_dict = StringTieGFF("assembled.gtf").get_dict()
         results = ResultsWrapper(
             df=f'{self.folder}/post_perc/{self.filetype}_results_04.txt',
             folder=self.folder,
             filetype=self.filetype,
             catalog_path=self._default_catalog_path(),
             legacy_columns=bool(getattr(self.args, "legacy_columns", False)),
+            string_dict=string_dict,
         )
         results.reformat(pre_validation=True)
 

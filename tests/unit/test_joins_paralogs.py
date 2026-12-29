@@ -22,10 +22,9 @@ from src.sequtils.postsearch.formatdata import LinkData
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-07 (Phase 2): ExtendedInformation.extract_spectra drops duplicates on (SpecFile, ScanNum), deleting paralogs")
 def test_paralog_retention(tmp_path: pathlib.Path):
     """BUG-07: Two paralogous novel smORFs supported by the same (SpecFile, ScanNum)
-    must BOTH be retained (deduplicating on (SpecFile, ScanNum, orf_id))."""
+    must BOTH be retained (deduplicating on (SpecFile, ScanNum, Extended ORF))."""
     df_path = tmp_path / "results_02.tsv"
     pd.DataFrame([
         {
@@ -49,17 +48,42 @@ def test_paralog_retention(tmp_path: pathlib.Path):
     ext = ExtendedInformation(alternatives=alts, results=str(df_path))
     ext.extract_spectra()
     assert len(ext.results) == 2, f"Paralog deleted! Only {len(ext.results)} row survived"
+    assert set(ext.results["Extended ORF"]) == {"gORF__1_1-60_forward", "gORF__2_5001-5060_forward"}
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-11 (Phase 2): extinfo.py and specfilt.py use regex .str.contains() on bare stop digits and protein IDs")
-def test_exact_joins_no_regex():
+def test_exact_joins_no_regex(tmp_path: pathlib.Path):
     """BUG-11: Neither ExtendedInformation.extract_spectra nor Coordinator.add_information
-    may use .str.contains() on bare coordinate digits or unescaped protein IDs."""
+    may use .str.contains() on bare coordinate digits or unescaped protein IDs, and
+    prefix-overlapping IDs (e.g. uproteins.1 vs uproteins.10) must never cross-match."""
     ext_src = inspect.getsource(ExtendedInformation.extract_spectra)
     coord_src = inspect.getsource(Coordinator.add_information)
     assert ".str.contains(" not in ext_src, "ExtendedInformation still uses .str.contains()"
     assert ".str.contains(" not in coord_src, "Coordinator still uses .str.contains()"
+
+    df_path = tmp_path / "results_02.tsv"
+    pd.DataFrame([
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 1, "Protein": "tORF_uproteins.10_1_1-60_",
+            "Genome Coordinates": "100-159", "Fixed Peptides": "PEPTIDEA",
+            "ORF Sequence": "MPEPTIDEAAAA",
+        },
+        {
+            "SpecFile": "run1.mzML", "ScanNum": 2, "Protein": "tORF_uproteins.1_1_1-60_",
+            "Genome Coordinates": "200-259", "Fixed Peptides": "PEPTIDEB",
+            "ORF Sequence": "MPEPTIDEBBBB",
+        },
+    ]).to_csv(df_path, sep="\t", index=False)
+
+    o_short = ORF(name="tORF_uproteins.1_1_1-60_", start=1, end=60, strand="forward", seq="MPEPTIDEBBBB")
+    o_ext = ORF(name="tORF_uproteins.1_ext_1-90_", start=1, end=90, strand="forward", seq="MMMMMPEPTIDEBBBB")
+    alts = {"uproteins.1:60": ORFCollection().add_orfs([o_short, o_ext])}
+    ext = ExtendedInformation(alternatives=alts, results=str(df_path))
+    ext.filter_alternatives(priorities=["tORF_uproteins.1_ext_1-90_"])
+    ext.extract_spectra()
+    assert len(ext.results) == 1
+    assert ext.results["ScanNum"].iloc[0] == 2
+    assert ext.results["Extended ORF"].iloc[0] == "tORF_uproteins.1_ext_1-90_"
 
 
 @pytest.mark.unit

@@ -166,95 +166,119 @@ class StringTieGFF(object):
         return orf_dict
 
 
+_TORF_COORD_RE = re.compile(
+    r"^(?:decoy_)?tORF_(.+?)_(\d+)_(\d+)-(\d+)(?:_(?:forward|reverse|[+-])?)?$"
+)
+_GORF_COORD_RE = re.compile(
+    r"^(?:decoy_)?gORF_.*_(\d+)-(\d+)(?:_(?:forward|reverse|[+-])?)?$"
+)
+
+
+def project_transcript_to_genome(
+    tx_start: int,
+    tx_end: int,
+    tx_strand: str,
+    orf_start: int,
+    orf_end: int,
+) -> tuple[int, int]:
+    """Project 1-based closed transcript-relative ORF coordinates onto 1-based closed genomic coordinates.
+
+    For ``+`` (and unstranded ``.``) transcripts:
+        genome_start = tx_start + orf_lo - 1
+        genome_end   = tx_start + orf_hi - 1
+    For ``-`` (``reverse``) transcripts:
+        genome_start = tx_end - orf_hi + 1
+        genome_end   = tx_end - orf_lo + 1
+    Always returns ``(genome_start, genome_end)`` with ``genome_start <= genome_end``.
+    """
+    tx_lo = min(int(tx_start), int(tx_end))
+    tx_hi = max(int(tx_start), int(tx_end))
+    orf_lo = min(int(orf_start), int(orf_end))
+    orf_hi = max(int(orf_start), int(orf_end))
+    strand = str(tx_strand or "+").strip().lower()
+    if strand in {"-", "reverse"}:
+        genome_start = tx_hi - orf_hi + 1
+        genome_end = tx_hi - orf_lo + 1
+    else:
+        genome_start = tx_lo + orf_lo - 1
+        genome_end = tx_lo + orf_hi - 1
+    return (min(genome_start, genome_end), max(genome_start, genome_end))
+
+
+def parse_transcript_orf_id(protein: str) -> tuple[str | None, int | None, int | None]:
+    """Parse ``tORF_<transcript_id>_<num>_<start>-<end>_`` preserving full isoform/underscore IDs."""
+    clean = str(protein).strip().split("(")[0].strip()
+    m = _TORF_COORD_RE.match(clean)
+    if not m:
+        return (None, None, None)
+    return (m.group(1), int(m.group(3)), int(m.group(4)))
+
+
+def parse_genome_orf_coords(protein: str) -> tuple[int | None, int | None]:
+    """Parse ``gORF_<contig>_<num>_<start>-<end>_<strand>`` safely even when contig contains '_'."""
+    clean = str(protein).strip().split("(")[0].strip()
+    m = _GORF_COORD_RE.match(clean)
+    if not m:
+        return (None, None)
+    s, e = int(m.group(1)), int(m.group(2))
+    return (min(s, e), max(s, e))
+
+
 class GenomeCoordinatesRNA(object):
-    """ For Transcriptome """
-    def __init__(self, psm_table, string_dict, ref_dict=None):
-        """ orf_dict is returned by get_dict() method from StringTieGFF class."""
+    """Project transcriptome ORF coordinates onto 1-based closed genomic coordinates (BUG-08A)."""
+
+    def __init__(self, psm_table, string_dict, ref_dict=None, catalog_index=None):
+        """``string_dict`` is returned by ``StringTieGFF.get_dict()``."""
         self.psm = pd.read_csv(psm_table, sep='\t')
         self.ids = self.psm["proteinIds"].tolist()
-        self.stringTieDict = string_dict
-        self.refSeqDict = ref_dict
+        self.stringTieDict = string_dict or {}
+        self.refSeqDict = ref_dict or {}
+        self.catalog_index = catalog_index or {}
         self.coordinates = []
-        # print(self.stringTieDict)
 
     def get_proteins(self):
-        coordinates = []
-        for i in self.ids:
-            proteins = i.split(",")
-            coord_set = ""
+        self.coordinates = []
+        for entry_list in self.ids:
+            proteins = [p.strip() for p in str(entry_list).split(",") if p.strip()]
+            coord_parts = []
             for protein in proteins:
-                # only for proteins in the transcriptome gff file
-                if 'ORF' in protein:
-                    if not ('gene' in protein or 'rna' in protein):
-                        # pos1 = protein.find("_")
-                        pos1 = protein.find("_") + 1
-                        # pos2 = protein.find(".")
-                        name = '.'.join(protein[pos1:].split(".")[:2])
-                        # pos2 = protein.find("_", pos1)
-                        # name = protein[pos1:pos2]
+                clean = protein.split("(")[0].strip()
+                if clean in self.catalog_index:
+                    rec = self.catalog_index[clean]
+                    coord_parts.append(f"{rec.genome_start}-{rec.genome_end}")
+                    continue
+
+                if 'ORF' in clean:
+                    tx_id, orf_start, orf_end = parse_transcript_orf_id(clean)
+                    tx_orf = self.stringTieDict.get(tx_id) if tx_id is not None else None
+                    if tx_orf is not None and orf_start is not None and orf_end is not None:
+                        g_start, g_end = project_transcript_to_genome(
+                            tx_start=tx_orf.start,
+                            tx_end=tx_orf.end,
+                            tx_strand=tx_orf.strand,
+                            orf_start=orf_start,
+                            orf_end=orf_end,
+                        )
+                        coord_parts.append(f"{g_start}-{g_end}")
                     else:
-                        # pos1 = protein.find("_gene-") + 6
-                        pos1 = protein.find("_") + 1
-                        # pos2 = protein.rfind("_", pos1, -1)
-                        pos2 = protein.find("_", pos1)
-                        # pos3 = protein.rfind("_", pos1, pos2)
-                        # name = protein[pos1:pos3]
-                        name = protein[pos1:pos2]
-                    if name in self.stringTieDict:
-                        start = self.stringTieDict[name].start
-                        end = self.stringTieDict[name].end
-                        orf_pos = protein.rfind("_", 0, -1) + 1
-                        orf_coords = protein[orf_pos:-1].split("-")
-                        orf_start = orf_coords[0]
-                        orf_end = orf_coords [1]
-
-                        genome_start = int(start) + int(orf_start)
-                        genome_end = int(start) + int(orf_end)
-
-                        if genome_start > genome_end:
-                            start = genome_end
-                            end = genome_start
-                        else:
-                            start = genome_start
-                            end = genome_end
-                        coords = f'{start}-{end}'
-                        # print(coords)
-
-                        if len(coord_set) > 0:
-                            coord_set += f',{coords}'
-                        else:
-                            coord_set += f'{coords}'
-                    else:
-                        if len(coord_set) > 0:
-                            coord_set += ',not found'
-                        else:
-                            coord_set += 'not found'
-                # only for already annotated proteins not found in StringTie GFF file
+                        coord_parts.append("not found")
                 else:
-                    if protein in self.refSeqDict:
-                        orf = self.refSeqDict[protein]
-                        start = orf.start - 1
-                        end = orf.end
-                        coords = f'{start}-{end}'
-                        # print(orf, start, end, coords)
-                        if len(coord_set) > 0:
-                            coord_set += f',{coords}'
-                        else:
-                            coord_set += f'{coords}'
+                    if clean in self.refSeqDict:
+                        orf = self.refSeqDict[clean]
+                        lo = min(int(orf.start), int(orf.end))
+                        hi = max(int(orf.start), int(orf.end))
+                        coord_parts.append(f"{lo}-{hi}")
                     else:
-                        if len(coord_set) > 0:
-                            coord_set += ',not found'
-                        else:
-                            coord_set += 'not found'
-            # print(coord_set)
-            self.coordinates.append(coord_set)
-
-        print(self.coordinates)
+                        coord_parts.append("not found")
+            self.coordinates.append(",".join(coord_parts))
         return self
 
     def save_table(self, output):
-        df = self.psm
-        df.insert(5, "Genome Coordinates", self.coordinates)
+        df = self.psm.copy()
+        if "Genome Coordinates" in df.columns:
+            df["Genome Coordinates"] = self.coordinates
+        else:
+            df.insert(min(5, len(df.columns)), "Genome Coordinates", self.coordinates)
         df.to_csv(f'{output}.txt', sep="\t", index=False)
         return self
 
@@ -267,58 +291,50 @@ def findnth(string, substring, n):
 
 
 class GenomeCoordinates(object):
-    """ For genome ORFs """
-    def __init__(self, psm_table, ref_dict=None):
-        """ ref_dict is returned by get_dict() method from RefSeqGFF class. """
+    """Resolve 1-based closed genomic coordinates for genome ORFs."""
+
+    def __init__(self, psm_table, ref_dict=None, catalog_index=None):
+        """``ref_dict`` is returned by ``RefSeqGFF.get_dict()``."""
         self.psm = pd.read_csv(psm_table, sep='\t')
         self.ids = self.psm["proteinIds"].tolist()
-        self.refSeqDict = ref_dict
+        self.refSeqDict = ref_dict or {}
+        self.catalog_index = catalog_index or {}
         self.coordinates = []
 
     def get_coords(self):
-        for i in range(len(self.ids)):
-            proteins = self.ids[i].split(",")
-            coord_set = ""
+        self.coordinates = []
+        for entry_list in self.ids:
+            proteins = [p.strip() for p in str(entry_list).split(",") if p.strip()]
+            coord_parts = []
             for protein in proteins:
-                if 'gORF' in protein:
-                    # pos1 = protein.find("_") + 1
-                    # print(protein)
-                    pos1 = findnth(protein, '_', 2) + 1
-                    pos2 = protein.rfind("_")
-                    coords = protein[pos1:pos2].split("-")
-                    start_c = coords[0]
-                    end_c = coords[1]
-                    if int(start_c) > int(end_c):
-                        start = end_c
-                        end = start_c
+                clean = protein.split("(")[0].strip()
+                if clean in self.catalog_index:
+                    rec = self.catalog_index[clean]
+                    coord_parts.append(f"{rec.genome_start}-{rec.genome_end}")
+                    continue
+
+                if 'gORF' in clean:
+                    g_start, g_end = parse_genome_orf_coords(clean)
+                    if g_start is not None and g_end is not None:
+                        coord_parts.append(f"{g_start}-{g_end}")
                     else:
-                        start = start_c
-                        end = end_c
-                    coords = f'{start}-{end}'
-                    if len(coord_set) > 0:
-                        coord_set += f',{coords}'
-                    else:
-                        coord_set += coords
+                        coord_parts.append("not found")
                 else:
-                    if protein in self.refSeqDict:
-                        orf = self.refSeqDict[protein]
-                        start = orf.start
-                        end = orf.end
-                        coords = f'{start}-{end}'
-                        if len(coord_set) > 0:
-                            coord_set += f',{coords}'
-                        else:
-                            coord_set += coords
+                    if clean in self.refSeqDict:
+                        orf = self.refSeqDict[clean]
+                        lo = min(int(orf.start), int(orf.end))
+                        hi = max(int(orf.start), int(orf.end))
+                        coord_parts.append(f"{lo}-{hi}")
                     else:
-                        if len(coord_set) > 0:
-                            coord_set += ',not found'
-                        else:
-                            coord_set += 'not found'
-            self.coordinates.append(coord_set)
+                        coord_parts.append("not found")
+            self.coordinates.append(",".join(coord_parts))
         return self
 
     def save_table(self, output):
-        df = self.psm
-        df.insert(5, "Genome Coordinates", self.coordinates)
+        df = self.psm.copy()
+        if "Genome Coordinates" in df.columns:
+            df["Genome Coordinates"] = self.coordinates
+        else:
+            df.insert(min(5, len(df.columns)), "Genome Coordinates", self.coordinates)
         df.to_csv(f'{output}.txt', sep="\t", index=False)
         return self

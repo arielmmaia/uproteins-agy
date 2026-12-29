@@ -18,12 +18,16 @@
 
 
 import pathlib
+import re
 from typing import Optional
 
 import pandas as pd
 
 from ..schema import ORFCatalog, adapt_to_legacy_columns
+from ..sequtils.locus import parse_transcript_orf_id, project_transcript_to_genome
 from ..sequtils.utilities import check_dir
+
+_ORF_COORD_SUFFIX_RE = re.compile(r"_\d+-\d+(?:_(?:forward|reverse|[+-])?)?$")
 
 
 class ResultsWrapper(object):
@@ -34,12 +38,14 @@ class ResultsWrapper(object):
         filetype,
         catalog_path: Optional[str | pathlib.Path] = None,
         legacy_columns: bool = False,
+        string_dict: Optional[dict] = None,
     ):
         self.df = pd.read_csv(df, sep='\t')
         self.folder = folder
         self.filetype = filetype
         self.catalog_path = pathlib.Path(catalog_path) if catalog_path is not None else None
         self.legacy_columns = bool(legacy_columns)
+        self.string_dict = string_dict or {}
         self.resultsFolder = f'{folder}/Results'
         check_dir(self.resultsFolder)
 
@@ -49,14 +55,46 @@ class ResultsWrapper(object):
         return {}
 
     def __get_orf_names(self):
-        new_names = []
         source_col = "Extended ORF" if "Extended ORF" in self.df.columns else "Protein"
         selected = self.df[source_col].tolist()
-        for orf in selected:
-            parts = str(orf).split("_")
-            new = '_'.join(parts[:-2]).replace('__', '_') if len(parts) > 2 else str(orf)
-            new_names.append(new)
-        return new_names
+        return [
+            _ORF_COORD_SUFFIX_RE.sub("", str(orf).strip()).replace("__", "_")
+            for orf in selected
+        ]
+
+    def _project_transcript_extended_coords(self) -> Optional[list[str]]:
+        if not self.string_dict or "Extended ORF" not in self.df.columns:
+            return None
+        projected: list[str] = []
+        existing = (
+            self.df["Genome Coordinates"].astype(str).tolist()
+            if "Genome Coordinates" in self.df.columns
+            else [""] * len(self.df)
+        )
+        ext_coords = (
+            self.df["Extended Coordinates"].astype(str).tolist()
+            if "Extended Coordinates" in self.df.columns
+            else [""] * len(self.df)
+        )
+        for idx, orf_id in enumerate(self.df["Extended ORF"].astype(str).tolist()):
+            tx_id, orf_s, orf_e = parse_transcript_orf_id(orf_id)
+            if (orf_s is None or orf_e is None) and "-" in ext_coords[idx]:
+                parts = ext_coords[idx].split("-", 1)
+                if parts[0].isdigit() and parts[1].isdigit():
+                    orf_s, orf_e = int(parts[0]), int(parts[1])
+            tx_orf = self.string_dict.get(tx_id) if tx_id is not None else None
+            if tx_orf is not None and orf_s is not None and orf_e is not None:
+                g_start, g_end = project_transcript_to_genome(
+                    tx_start=tx_orf.start,
+                    tx_end=tx_orf.end,
+                    tx_strand=tx_orf.strand,
+                    orf_start=orf_s,
+                    orf_end=orf_e,
+                )
+                projected.append(f"{g_start}-{g_end}")
+            else:
+                projected.append(existing[idx])
+        return projected
 
     def reformat(self, pre_validation=True):
         catalog_index = self._load_catalog_index()
@@ -91,15 +129,27 @@ class ResultsWrapper(object):
 
         # Legacy table path (preserved when no ORFCatalog is present)
         new_names = self.__get_orf_names()
-        to_remove = [
-            c for c in ('ORF Sequence', 'Protein', 'Fixed Peptides', 'Extended ORF', 'Genome Coordinates')
-            if c in self.df.columns
-        ]
+        is_transcriptome = str(self.filetype).lower() == "transcriptome"
+        projected_genome_coords = self._project_transcript_extended_coords() if is_transcriptome else None
+
+        drop_candidates = ['ORF Sequence', 'Protein', 'Fixed Peptides', 'Extended ORF']
+        # BUG-08B: Never drop true genomic "Genome Coordinates" for transcriptome rows.
+        if not is_transcriptome and "Extended Coordinates" in self.df.columns:
+            drop_candidates.append('Genome Coordinates')
+        to_remove = [c for c in drop_candidates if c in self.df.columns]
         self.df = self.df.drop(columns=to_remove)
-        self.df = self.df.rename(columns={
-            'Extended Sequence': 'Protein sequence',
-            'Extended Coordinates': 'Genome Coordinates',
-        })
+
+        rename_map = {'Extended Sequence': 'Protein sequence'}
+        if is_transcriptome:
+            if 'Extended Coordinates' in self.df.columns:
+                rename_map['Extended Coordinates'] = 'Transcript Coordinates'
+            if projected_genome_coords is not None:
+                self.df["Genome Coordinates"] = projected_genome_coords
+        else:
+            if 'Extended Coordinates' in self.df.columns:
+                rename_map['Extended Coordinates'] = 'Genome Coordinates'
+
+        self.df = self.df.rename(columns=rename_map)
         self.df.insert(min(1, len(self.df.columns)), "ORF name", new_names)
         self.df.to_csv(out_path, sep='\t', index=False)
         return self

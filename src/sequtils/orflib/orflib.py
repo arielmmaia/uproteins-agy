@@ -22,7 +22,8 @@ from Bio import SeqIO
 
 class ORF(object):
     def __init__(self, name=None, seq=None, start=None, end=None, cds=None, strand=None, chromosome=None,
-                 transcript=None, origin=None, appearances=1, experiment=None, protein_sequence=None):
+                 transcript=None, origin=None, appearances=1, experiment=None, protein_sequence=None,
+                 free_energy=None, shine=None, start_codon=None):
         self.name = name
         self.seq = seq
         self.start = start
@@ -32,9 +33,9 @@ class ORF(object):
         self.chromosome = chromosome
         self.transcript = transcript
         self.origin = origin
-        self.start_codon = None
-        self.shineDalgarno = None
-        self.freeEnergy = None
+        self.start_codon = start_codon
+        self.shineDalgarno = shine
+        self.freeEnergy = free_energy
         self.proteinSequence = protein_sequence
 
         self.MSPeptides = []

@@ -15,15 +15,15 @@ import pytest
 
 from src.postprocess.resultwrapper import ResultsWrapper
 from src.sequtils.frame_translation import GenomeTranslator
-from src.sequtils.locus import GenomeCoordinatesRNA, StringTieGFF
+from src.sequtils.locus import GenomeCoordinates, GenomeCoordinatesRNA, StringTieGFF
 from tests.fixtures.synthetic import SyntheticWorkspace
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-08A (Phase 2): GenomeCoordinatesRNA ignores '-' strand and is off by +1")
 def test_rna_genome_projection(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
     """BUG-08A: Verify exact 1-based genomic projection for both minus-strand
-    (gene-Rv2535c: 2859767-2859871) and plus-strand (gene-Rv2975a: 3331905-3332045)."""
+    (gene-Rv2535c: 2859767-2859871), plus-strand (gene-Rv2975a: 3331905-3332045),
+    and full StringTie isoforms (uproteins.1.1 / uproteins.1.2) plus multi-underscore gORFs."""
     monkeypatch.chdir(tmp_path)
     gtf_copy = tmp_path / "assembled.gtf"
     gtf_copy.write_text(synthetic_workspace.assembled_gtf.read_text())
@@ -34,15 +34,24 @@ def test_rna_genome_projection(synthetic_workspace: SyntheticWorkspace, tmp_path
         "PSMId\tproteinIds\n"
         "s1\ttORF_gene-Rv2535c_69307_548-652_\n"
         "s2\ttORF_gene-Rv2975a_80936_52-192_\n"
+        "s3\ttORF_uproteins.1.2_12_10-100_\n"
+        "s4\tUNKNOWN_PROTEIN\n"
     )
-    coords = GenomeCoordinatesRNA(str(psm_path), string_dict=string_dict).get_proteins()
+    coords = GenomeCoordinatesRNA(str(psm_path), string_dict=string_dict, ref_dict=None).get_proteins()
     assert coords.coordinates[0] == "2859767-2859871"
     assert coords.coordinates[1] == "3331905-3332045"
+    assert coords.coordinates[2] == "1009-1099"
+    assert coords.coordinates[3] == "not found"
+
+    # Also verify GenomeCoordinates handles multi-underscore contigs (e.g. NC_000962.3)
+    gpsm = tmp_path / "gpsm.tsv"
+    gpsm.write_text("PSMId\tproteinIds\ns1\tgORF_NC_000962.3_7_120-210_reverse\n")
+    gcoords = GenomeCoordinates(str(gpsm), ref_dict=None).get_coords()
+    assert gcoords.coordinates[0] == "120-210"
 
 
 @pytest.mark.unit
-@pytest.mark.xfail(strict=True, reason="BUG-08B (Phase 2): ResultsWrapper drops Genome Coordinates and renames Extended Coordinates to it")
-def test_wrapper_keeps_genomic_coords(tmp_path: pathlib.Path):
+def test_wrapper_keeps_genomic_coords(synthetic_workspace: SyntheticWorkspace, tmp_path: pathlib.Path):
     """BUG-08B: ResultsWrapper.reformat() must preserve true genomic coordinates
     rather than replacing them with transcript-local Extended Coordinates."""
     inp = tmp_path / "trans_04.tsv"
@@ -63,6 +72,25 @@ def test_wrapper_keeps_genomic_coords(tmp_path: pathlib.Path):
     ResultsWrapper(df=str(inp), folder=str(tmp_path), filetype="transcriptome").reformat(pre_validation=True)
     res = pd.read_csv(tmp_path / "Results" / "transcriptome_pre_validation_results.txt", sep="\t")
     assert res["Genome Coordinates"].iloc[0] == "3331905-3332045"
+    assert res["Transcript Coordinates"].iloc[0] == "52-192"
+
+    # With string_dict supplied, an extended minus-strand transcript ORF reprojects cleanly
+    gtf_copy = tmp_path / "assembled.gtf"
+    gtf_copy.write_text(synthetic_workspace.assembled_gtf.read_text())
+    string_dict = StringTieGFF(str(gtf_copy)).get_dict()
+    inp_minus = tmp_path / "trans_minus_04.tsv"
+    df_minus = df.copy()
+    df_minus["Extended ORF"] = "tORF_gene-Rv2535c_69307_548-652_"
+    df_minus["Extended Coordinates"] = "548-652"
+    df_minus["Genome Coordinates"] = "2859767-2859871"
+    df_minus["Protein"] = "tORF_gene-Rv2535c_69307_600-652_"
+    df_minus.to_csv(inp_minus, sep="\t", index=False)
+    ResultsWrapper(
+        df=str(inp_minus), folder=str(tmp_path), filetype="transcriptome", string_dict=string_dict
+    ).reformat(pre_validation=True)
+    res_minus = pd.read_csv(tmp_path / "Results" / "transcriptome_pre_validation_results.txt", sep="\t")
+    assert res_minus["Genome Coordinates"].iloc[0] == "2859767-2859871"
+    assert res_minus["Transcript Coordinates"].iloc[0] == "548-652"
 
 
 @pytest.mark.unit
